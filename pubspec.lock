@@ -65,6 +65,13 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "2.2.2"
+  download_storage:
+    dependency: "direct main"
+    description:
+      path: "plugins/download_storage"
+      relative: true
+    source: path
+    version: "0.1.0"
   fake_async:
     dependency: transitive
     description:
