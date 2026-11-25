@@ -736,6 +736,75 @@ void onReceiverStart(ServiceInstance service) async {
   });
 }
 
+class _ReceiverLogo extends StatelessWidget {
+  const _ReceiverLogo();
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      label: 'Media receiver logo',
+      image: true,
+      child: SizedBox(
+        width: 96,
+        height: 96,
+        child: Stack(
+          children: [
+            Container(
+              width: 88,
+              height: 88,
+              decoration: const BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFF0F766E), Color(0xFF2DD4BF)],
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Color(0x3314B8A6),
+                    blurRadius: 20,
+                    offset: Offset(0, 8),
+                  ),
+                ],
+              ),
+              child: const Icon(
+                Icons.wifi_tethering_rounded,
+                color: Colors.white,
+                size: 50,
+              ),
+            ),
+            Positioned(
+              right: 0,
+              bottom: 0,
+              child: Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF0FDFA),
+                  shape: BoxShape.circle,
+                  border: Border.all(color: Colors.white, width: 3),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x260F766E),
+                      blurRadius: 8,
+                      offset: Offset(0, 3),
+                    ),
+                  ],
+                ),
+                child: const Icon(
+                  Icons.play_arrow_rounded,
+                  color: Color(0xFF0F766E),
+                  size: 25,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class ReceiverHomePage extends StatefulWidget {
   const ReceiverHomePage({super.key});
   @override
@@ -874,7 +943,7 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              const Icon(Icons.wifi_tethering, size: 64, color: Colors.green),
+              const _ReceiverLogo(),
               const SizedBox(height: 16),
               const Text(
                 'Receiver Running in Background',
