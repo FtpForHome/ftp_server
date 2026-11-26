@@ -48,6 +48,9 @@ final class NativeFtpServer {
 
     interface Listener {
         void onStatus(boolean running, int port, String message);
+
+        default void onFilePublished(String path) {
+        }
     }
 
     static final int PRIMARY_CONTROL_PORT = 2121;
@@ -611,6 +614,7 @@ final class NativeFtpServer {
                     storage.cancelWriting(writerId);
                 }
             }
+            listener.onFilePublished(path);
             reply("226 Transfer complete");
         }
 

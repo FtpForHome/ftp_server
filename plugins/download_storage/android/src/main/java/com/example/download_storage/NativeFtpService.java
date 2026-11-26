@@ -13,6 +13,14 @@ import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
 
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -24,13 +32,19 @@ public final class NativeFtpService extends Service {
     private static final String ACTION_STOP = "com.example.ftp_server.STOP_FTP";
     private static final String CHANNEL_ID = "native_ftp_server";
     private static final int NOTIFICATION_ID = 4211;
+    private static final String JOB_PATH_PREFIX = ".receiver/jobs/";
     private static volatile boolean serviceCreated;
 
     private final ExecutorService serviceExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService downloadExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean startRequested = new AtomicBoolean();
     private final AtomicBoolean stopping = new AtomicBoolean();
+    private final Set<String> queuedJobs = ConcurrentHashMap.newKeySet();
     private volatile NativeFtpServer ftpServer;
     private DownloadStoragePlugin storage;
+    private FtpControlStorage controlStorage;
+    private volatile NativeUrlDownloader activeDownloader;
+    private volatile String startupError;
     private WifiManager.WifiLock wifiLock;
 
     static Intent serviceIntent(Context context) {
@@ -61,6 +75,20 @@ public final class NativeFtpService extends Service {
         createNotificationChannel();
         startForegroundCompat(notification("Starting FTP server..."));
         storage = new DownloadStoragePlugin(getApplicationContext());
+        try {
+            controlStorage = new FtpControlStorage(
+                    getFilesDir(),
+                    storage.nativeFtpStorage(),
+                    this::buildStatusJson
+            );
+        } catch (IOException error) {
+            startupError = "Could not initialize FTP job storage.";
+            Log.e(TAG, startupError, error);
+            writeStatus(false, 0, startupError);
+            updateNotification(startupError);
+            recordDiagnostic("native_ftp_storage_init_failed", error.getMessage());
+            return;
+        }
         acquireWifiLock();
         writeStatus(false, 0, "Starting native FTP server...");
     }
@@ -73,6 +101,11 @@ public final class NativeFtpService extends Service {
                     .putBoolean(FTP_ENABLED_KEY, false)
                     .apply();
             recordDiagnostic("ftp_server_stop_requested", "Stopped from the FTP notification.");
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
+
+        if (startupError != null) {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
@@ -98,16 +131,24 @@ public final class NativeFtpService extends Service {
                 return;
             }
             NativeFtpServer server = new NativeFtpServer(
-                    storage.nativeFtpStorage(),
-                    (running, port, message) -> {
-                        writeStatus(running, port, message);
-                        updateNotification(message);
-                        recordDiagnostic(
-                                running
-                                        ? "native_ftp_server_started"
-                                        : "native_ftp_server_stopped",
-                                message
-                        );
+                    controlStorage,
+                    new NativeFtpServer.Listener() {
+                        @Override
+                        public void onStatus(boolean running, int port, String message) {
+                            writeStatus(running, port, message);
+                            updateNotification(message);
+                            recordDiagnostic(
+                                    running
+                                            ? "native_ftp_server_started"
+                                            : "native_ftp_server_stopped",
+                                    message
+                            );
+                        }
+
+                        @Override
+                        public void onFilePublished(String path) {
+                            enqueueUploadedJob(path);
+                        }
                     }
             );
             synchronized (this) {
@@ -118,6 +159,7 @@ public final class NativeFtpService extends Service {
             }
             try {
                 server.start();
+                restorePendingJobs();
             } catch (Exception error) {
                 String message = error.getMessage() == null
                         ? "Could not start the native FTP server."
@@ -131,6 +173,217 @@ public final class NativeFtpService extends Service {
         } finally {
             startRequested.set(false);
         }
+    }
+
+    private void enqueueUploadedJob(String path) {
+        if (path == null || !path.startsWith(JOB_PATH_PREFIX) || !path.endsWith(".json")) {
+            return;
+        }
+        String jobId = path.substring(
+                JOB_PATH_PREFIX.length(),
+                path.length() - ".json".length()
+        );
+        if (!jobId.matches("[A-Za-z0-9_-]{1,64}") || !queuedJobs.add(jobId)) {
+            return;
+        }
+        try {
+            writeJobResult(jobId, "queued", "Download job received.", null, 0, -1);
+            downloadExecutor.execute(() -> processJob(jobId));
+        } catch (Exception error) {
+            queuedJobs.remove(jobId);
+            Log.e(TAG, "Could not queue FTP download job " + jobId, error);
+            recordDiagnostic("native_download_job_queue_failed", error.getMessage());
+        }
+    }
+
+    private void restorePendingJobs() {
+        FtpControlStorage currentStorage = controlStorage;
+        if (currentStorage == null || stopping.get()) {
+            return;
+        }
+        for (String jobId : currentStorage.listJobIds()) {
+            try {
+                String result = currentStorage.readJobResult(jobId);
+                if (result != null) {
+                    String state = new JSONObject(result).optString("status");
+                    if ("completed".equals(state) || "failed".equals(state)) {
+                        continue;
+                    }
+                }
+                if (queuedJobs.add(jobId)) {
+                    downloadExecutor.execute(() -> processJob(jobId));
+                }
+            } catch (Exception error) {
+                Log.e(TAG, "Could not restore FTP download job " + jobId, error);
+                recordDiagnostic("native_download_job_restore_failed", error.getMessage());
+            }
+        }
+    }
+
+    private void processJob(String jobId) {
+        FtpControlStorage currentStorage = controlStorage;
+        if (currentStorage == null || stopping.get()) {
+            queuedJobs.remove(jobId);
+            return;
+        }
+
+        long[] progressState = new long[]{0, -1, 0, 0};
+        NativeUrlDownloader downloader = null;
+        String terminalNotification = "FTP server running.";
+        try {
+            JSONObject job = new JSONObject(currentStorage.readJob(jobId));
+            String url = job.optString("url", "").trim();
+            if (url.isEmpty()) {
+                throw new IOException("Download job must include a URL.");
+            }
+            if (url.length() > 8192 || !job.optString("id", jobId).equals(jobId)) {
+                throw new IOException("Download job URL or ID is invalid.");
+            }
+            Object nameValue = job.opt("fileName");
+            String requestedName = nameValue instanceof String ? (String) nameValue : null;
+            downloader = new NativeUrlDownloader(currentStorage);
+            activeDownloader = downloader;
+            setDownloadForegroundType(true, "Downloading job " + jobId + "...");
+            writeJobResult(jobId, "running", "Downloading.", null, 0, -1);
+            updateNotification("Downloading job " + jobId + "...");
+            NativeUrlDownloader.ProgressListener progress = (downloaded, total) -> {
+                progressState[0] = downloaded;
+                progressState[1] = total;
+                long percent = total > 0
+                        ? Math.min(100, (long) (downloaded * 100d / total))
+                        : -1;
+                if (downloaded - progressState[3] >= 1024 * 1024 || downloaded == total) {
+                    progressState[3] = downloaded;
+                    updateNotification(percent >= 0
+                            ? "Download " + percent + "% complete"
+                            : "Downloaded " + readableBytes(downloaded));
+                }
+                if (downloaded == total || downloaded - progressState[2] >= 1024 * 1024) {
+                    progressState[2] = downloaded;
+                    try {
+                        writeJobResult(
+                                jobId,
+                                "running",
+                                "Downloading.",
+                                null,
+                                downloaded,
+                                total
+                        );
+                    } catch (IOException error) {
+                        Log.e(TAG, "Could not update download job progress " + jobId, error);
+                    }
+                }
+            };
+            String fileName = downloader.download(url, requestedName, progress);
+            writeJobResult(
+                    jobId,
+                    "completed",
+                    "Download completed.",
+                    fileName,
+                    progressState[0],
+                    progressState[1]
+            );
+            recordDiagnostic("native_download_job_completed", jobId + ": " + fileName);
+            terminalNotification = "FTP server running. Download complete.";
+            updateNotification(terminalNotification);
+        } catch (Exception error) {
+            String message = error.getMessage() == null
+                    ? "The download job failed."
+                    : error.getMessage();
+            boolean retryOnNextStart = stopping.get();
+            try {
+                writeJobResult(
+                        jobId,
+                        retryOnNextStart ? "queued" : "failed",
+                        retryOnNextStart ? "Download interrupted; it will be retried." : message,
+                        null,
+                        progressState[0],
+                        progressState[1]
+                );
+            } catch (IOException resultError) {
+                error.addSuppressed(resultError);
+            }
+            Log.e(TAG, "FTP download job failed: " + jobId, error);
+            if (!retryOnNextStart) {
+                recordDiagnostic("native_download_job_failed", jobId + ": " + message);
+                terminalNotification = "Download failed: " + message;
+                updateNotification(terminalNotification);
+            }
+        } finally {
+            if (activeDownloader == downloader) {
+                activeDownloader = null;
+            }
+            if (!stopping.get()) {
+                setDownloadForegroundType(false, terminalNotification);
+            }
+            queuedJobs.remove(jobId);
+        }
+    }
+
+    private void setDownloadForegroundType(boolean downloading, String notificationText) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return;
+        }
+        int serviceType = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+        if (downloading) {
+            serviceType |= android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+        }
+        startForeground(NOTIFICATION_ID, notification(notificationText), serviceType);
+    }
+
+    private void writeJobResult(String jobId, String status, String message, String fileName,
+            long downloadedBytes, long totalBytes) throws IOException {
+        FtpControlStorage currentStorage = controlStorage;
+        if (currentStorage == null) {
+            throw new IOException("FTP job storage is unavailable.");
+        }
+        try {
+            JSONObject result = new JSONObject()
+                    .put("id", jobId)
+                    .put("status", status)
+                    .put("message", message)
+                    .put("updatedAtMs", System.currentTimeMillis())
+                    .put("downloadedBytes", downloadedBytes)
+                    .put("totalBytes", totalBytes);
+            if (fileName != null) {
+                result.put("fileName", fileName);
+            }
+            currentStorage.writeJobResult(jobId, result.toString());
+        } catch (org.json.JSONException error) {
+            throw new IOException("Could not serialize FTP download job status.", error);
+        }
+    }
+
+    private String buildStatusJson() throws Exception {
+        android.content.SharedPreferences preferences = getSharedPreferences(PREFERENCES, MODE_PRIVATE);
+        JSONObject status = new JSONObject()
+                .put("ftpRunning", preferences.getBoolean("native_ftp_running", false))
+                .put("ftpPort", preferences.getInt("native_ftp_port", 0))
+                .put("message", preferences.getString(
+                        "native_ftp_message",
+                        "Native FTP service is stopped."
+                ))
+                .put("updatedAtMs", System.currentTimeMillis());
+        File batteryFile = new File(getFilesDir(), "battery_state.json");
+        if (batteryFile.isFile()) {
+            byte[] bytes = new byte[(int) Math.min(batteryFile.length(), 4096)];
+            try (FileInputStream input = new FileInputStream(batteryFile)) {
+                int count = input.read(bytes);
+                if (count > 0) {
+                    status.put("battery", new JSONObject(
+                            new String(bytes, 0, count, StandardCharsets.UTF_8)
+                    ));
+                }
+            }
+        }
+        return status.toString();
+    }
+
+    private String readableBytes(long bytes) {
+        if (bytes < 1024 * 1024) {
+            return (bytes / 1024) + " KB downloaded";
+        }
+        return String.format(java.util.Locale.ROOT, "%.1f MB downloaded", bytes / 1048576d);
     }
 
     private void writeStatus(boolean running, int port, String message) {
@@ -147,13 +400,17 @@ public final class NativeFtpService extends Service {
         if (currentStorage == null) {
             return;
         }
-        serviceExecutor.execute(() -> {
-            try {
-                currentStorage.recordNativeDiagnostic(event, message);
-            } catch (Exception error) {
-                Log.e(TAG, "Could not write FTP diagnostic event: " + event, error);
-            }
-        });
+        try {
+            serviceExecutor.execute(() -> {
+                try {
+                    currentStorage.recordNativeDiagnostic(event, message);
+                } catch (Exception error) {
+                    Log.e(TAG, "Could not write FTP diagnostic event: " + event, error);
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException error) {
+            Log.w(TAG, "Skipped diagnostic event after service shutdown: " + event, error);
+        }
     }
 
     private void acquireWifiLock() {
@@ -262,9 +519,14 @@ public final class NativeFtpService extends Service {
     @Override
     public void onDestroy() {
         serviceCreated = false;
+        stopping.set(true);
+        NativeUrlDownloader downloader = activeDownloader;
+        if (downloader != null) {
+            downloader.cancel();
+        }
+        downloadExecutor.shutdownNow();
         NativeFtpServer server;
         synchronized (this) {
-            stopping.set(true);
             server = ftpServer;
             ftpServer = null;
         }
@@ -278,6 +540,7 @@ public final class NativeFtpService extends Service {
         if (currentStorage != null) {
             serviceExecutor.execute(() -> {
                 try {
+                    downloadExecutor.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS);
                     currentStorage.closeNativeStorage();
                 } catch (Exception error) {
                     Log.e(TAG, "Could not clean up native FTP storage.", error);

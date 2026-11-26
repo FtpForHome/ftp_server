@@ -2,12 +2,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_config.dart';
-import '../models/battery_info.dart';
-import '../services/diagnostics_log_service.dart';
 import '../services/ftp_server.dart';
 import '../utils/network_utils.dart';
 import 'diagnostics_log_page.dart';
@@ -89,64 +86,33 @@ class ReceiverHomePage extends StatefulWidget {
 
 class _ReceiverHomePageState extends State<ReceiverHomePage>
     with WidgetsBindingObserver {
-  String _lastEvent = 'HTTP download server and FTP server are stopped.';
   String? _downloadDirectory;
-  String _httpStatusText = 'HTTP download server is stopped.';
   String _ftpStatusText = 'Loading FTP status...';
   String? _ftpUsername;
   String? _ftpPassword;
   String? _ftpAddress;
   int? _ftpPort;
-  bool _httpRunning = false;
-  bool _httpBusy = false;
   bool _ftpRunning = false;
   bool _ftpBusy = false;
   bool _isChoosingDirectory = false;
-  bool _checkingService = false;
-  bool _serviceUnavailableNoted = false;
-  StreamSubscription<Map<String, dynamic>?>? _statusSub;
-  StreamSubscription<Map<String, dynamic>?>? _httpStatusSub;
-  Timer? _batteryTimer;
-  Timer? _serviceWatchdogTimer;
+  Timer? _ftpStatusTimer;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _statusSub = FlutterBackgroundService().on('status').listen((data) {
-      if (mounted) setState(() => _lastEvent = '${data?['text'] ?? ''}');
-    });
-    _httpStatusSub = FlutterBackgroundService().on('httpStatus').listen((data) {
-      if (!mounted || data == null) return;
-      setState(() {
-        _httpStatusText =
-            '${data['text'] ?? 'HTTP download server status unavailable'}';
-        _httpRunning = data['running'] == true;
-        final normalizedStatus = _httpStatusText.toLowerCase();
-        _httpBusy =
-            normalizedStatus.contains('starting') ||
-            normalizedStatus.contains('stopping');
-      });
-    });
     _syncDeviceContext();
     _loadServerSettings();
-    _batteryTimer = Timer.periodic(
-      const Duration(seconds: 10),
-      (_) => _refreshBatteryInfo(),
-    );
-    _serviceWatchdogTimer = Timer.periodic(
+    _ftpStatusTimer = Timer.periodic(
       const Duration(seconds: 15),
-      (_) => _checkReceiverService(),
+      (_) => _refreshFtpStatus(),
     );
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _statusSub?.cancel();
-    _httpStatusSub?.cancel();
-    _batteryTimer?.cancel();
-    _serviceWatchdogTimer?.cancel();
+    _ftpStatusTimer?.cancel();
     super.dispose();
   }
 
@@ -160,12 +126,6 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
 
   Future<void> _syncDeviceContext() async {
     try {
-      final filesDir = await deviceChannel.invokeMethod<String>('getFilesDir');
-      if (filesDir != null && filesDir.isNotEmpty) {
-        FlutterBackgroundService().invoke('setFilesDir', {'path': filesDir});
-      }
-    } catch (_) {}
-    try {
       final downloadDirectory = await deviceChannel.invokeMethod<String>(
         'getDownloadDirectory',
       );
@@ -173,19 +133,19 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
         if (mounted) {
           setState(() => _downloadDirectory = downloadDirectory);
         }
-        FlutterBackgroundService().invoke('setMoviesDir', {
-          'path': downloadDirectory,
-        });
       }
     } on PlatformException catch (error) {
       if (mounted) {
-        setState(() {
-          _lastEvent =
-              'Could not load the download folder: ${error.message ?? error.code}';
-        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Could not load the download folder: '
+              '${error.message ?? error.code}',
+            ),
+          ),
+        );
       }
     }
-    await _refreshBatteryInfo();
   }
 
   Future<void> _loadServerSettings() async {
@@ -194,9 +154,6 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
           .invokeMapMethod<String, String>('getFtpCredentials');
       final ftpEnabled = await downloadStorageChannel.invokeMethod<bool>(
         'isFtpEnabled',
-      );
-      final httpEnabled = await downloadStorageChannel.invokeMethod<bool>(
-        'isHttpEnabled',
       );
       final ftpStatus = await downloadStorageChannel
           .invokeMapMethod<dynamic, dynamic>('getNativeFtpStatus');
@@ -219,105 +176,13 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
             : 'FTP server is stopped.';
         _ftpBusy = false;
       });
-      final service = FlutterBackgroundService();
-      final serviceRunning = await service.isRunning();
-      if (httpEnabled == true && !serviceRunning) {
-        _serviceUnavailableNoted =
-            await DiagnosticsLogService.recordUnexpectedStopIfMarked();
-        final started = await service.startService();
-        if (!started && mounted) {
-          setState(() {
-            _httpStatusText = 'Android did not start the HTTP server service.';
-            _httpRunning = false;
-            _httpBusy = false;
-          });
-        }
-      } else if (serviceRunning) {
-        _serviceUnavailableNoted = false;
-        service.invoke(httpEnabled == true ? 'getHttpStatus' : 'stopHttp');
-      } else {
-        await DiagnosticsLogService.markServiceRunning(false);
-      }
-      if (mounted) {
-        setState(() {
-          _httpStatusText = httpEnabled == true
-              ? 'HTTP download server is starting...'
-              : serviceRunning
-              ? 'Stopping HTTP download server...'
-              : 'HTTP download server is stopped.';
-          if (httpEnabled != true && !serviceRunning) {
-            _httpRunning = false;
-          }
-          _httpBusy = httpEnabled == true ? !_httpRunning : serviceRunning;
-        });
-      }
     } on PlatformException catch (error) {
       if (mounted) {
         setState(() {
           _ftpStatusText = 'FTP unavailable: ${error.message}';
-          _httpStatusText = 'HTTP server unavailable: ${error.message}';
           _ftpBusy = false;
-          _httpBusy = false;
         });
       }
-    }
-  }
-
-  Future<void> _checkReceiverService() async {
-    if (_checkingService) return;
-    _checkingService = true;
-    try {
-      final httpEnabled = await downloadStorageChannel.invokeMethod<bool>(
-        'isHttpEnabled',
-      );
-      await _refreshFtpStatus();
-      if (httpEnabled != true) {
-        _serviceUnavailableNoted = false;
-        final serviceRunning = await FlutterBackgroundService().isRunning();
-        if (serviceRunning) {
-          FlutterBackgroundService().invoke('stopHttp');
-          if (mounted) {
-            setState(() {
-              _httpBusy = true;
-              _httpStatusText = 'Stopping HTTP download server...';
-            });
-          }
-        } else if (mounted && (_httpRunning || _httpBusy)) {
-          setState(() {
-            _httpRunning = false;
-            _httpBusy = false;
-            _httpStatusText = 'HTTP download server is stopped.';
-          });
-        }
-        return;
-      }
-
-      final running = await FlutterBackgroundService().isRunning();
-      if (running) {
-        _serviceUnavailableNoted = false;
-        FlutterBackgroundService().invoke('getHttpStatus');
-        return;
-      }
-      if (_serviceUnavailableNoted) return;
-
-      final logged = await DiagnosticsLogService.recordUnexpectedStopIfMarked();
-      _serviceUnavailableNoted = true;
-      if (mounted) {
-        setState(() {
-          _httpRunning = false;
-          _httpBusy = false;
-          _httpStatusText = logged
-              ? 'Receiver service stopped unexpectedly; diagnostics recorded.'
-              : 'HTTP service is not running while enabled.';
-        });
-      }
-    } on PlatformException catch (error) {
-      await DiagnosticsLogService.record(
-        'receiver_watchdog_check_failed',
-        details: {'error': error.message ?? error.code},
-      );
-    } finally {
-      _checkingService = false;
     }
   }
 
@@ -363,74 +228,6 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
           _ftpStatusText = 'FTP unavailable: ${error.message ?? error.code}';
         });
       }
-    }
-  }
-
-  Future<void> _startHttpServer() async {
-    setState(() {
-      _httpBusy = true;
-      _httpStatusText = 'Starting HTTP download server...';
-    });
-    try {
-      await downloadStorageChannel.invokeMethod<void>('setHttpEnabled', {
-        'enabled': true,
-      });
-      final service = FlutterBackgroundService();
-      if (await service.isRunning()) {
-        throw StateError('The HTTP server service is already running.');
-      }
-      final started = await service.startService();
-      if (!started) {
-        throw StateError('Android did not start the HTTP server service.');
-      }
-    } on PlatformException catch (error) {
-      await downloadStorageChannel.invokeMethod<void>('setHttpEnabled', {
-        'enabled': false,
-      });
-      if (!mounted) return;
-      setState(() {
-        _httpBusy = false;
-        _httpStatusText =
-            'Could not start HTTP server: ${error.message ?? error.code}';
-      });
-    } on StateError catch (error) {
-      await downloadStorageChannel.invokeMethod<void>('setHttpEnabled', {
-        'enabled': false,
-      });
-      if (!mounted) return;
-      setState(() {
-        _httpBusy = false;
-        _httpStatusText = error.message;
-      });
-    }
-  }
-
-  Future<void> _stopHttpServer() async {
-    setState(() {
-      _httpBusy = true;
-      _httpStatusText = 'Stopping HTTP download server...';
-    });
-    try {
-      await downloadStorageChannel.invokeMethod<void>('setHttpEnabled', {
-        'enabled': false,
-      });
-      final service = FlutterBackgroundService();
-      if (await service.isRunning()) {
-        service.invoke('stopHttp');
-      } else if (mounted) {
-        setState(() {
-          _httpRunning = false;
-          _httpBusy = false;
-          _httpStatusText = 'HTTP download server is stopped.';
-        });
-      }
-    } on PlatformException catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _httpBusy = false;
-        _httpStatusText =
-            'Could not stop HTTP server: ${error.message ?? error.code}';
-      });
     }
   }
 
@@ -500,7 +297,6 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
         'pickDownloadDirectory',
       );
       if (path != null && path.isNotEmpty) {
-        FlutterBackgroundService().invoke('setMoviesDir', {'path': path});
         if (mounted) {
           setState(() => _downloadDirectory = path);
         }
@@ -520,22 +316,6 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
         setState(() => _isChoosingDirectory = false);
       }
     }
-  }
-
-  Future<void> _refreshBatteryInfo() async {
-    try {
-      final raw = await deviceChannel.invokeMethod<Map<dynamic, dynamic>>(
-        'getBatteryInfo',
-      );
-      final parsed = BatteryInfo.fromMap(raw);
-      if (parsed != null) {
-        FlutterBackgroundService().invoke('batteryUpdate', {
-          'level': parsed.level,
-          'isCharging': parsed.isCharging,
-          'updatedAtMs': parsed.updatedAtMs,
-        });
-      }
-    } catch (_) {}
   }
 
   String _displayDownloadDirectory(String path) {
@@ -581,9 +361,7 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
                 const _ReceiverLogo(),
                 const SizedBox(height: 16),
                 Text(
-                  _httpRunning || _ftpRunning
-                      ? 'Receiver Running in Background'
-                      : 'Receiver Ready',
+                  _ftpRunning ? 'FTP Server Running' : 'Receiver Ready',
                   style: const TextStyle(
                     fontSize: 18,
                     fontWeight: FontWeight.bold,
@@ -614,43 +392,6 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         Text(
-                          'HTTP download server',
-                          style: Theme.of(context).textTheme.titleLarge,
-                        ),
-                        const SizedBox(height: 8),
-                        Text(_httpStatusText),
-                        const SizedBox(height: 12),
-                        FilledButton.icon(
-                          onPressed: _httpBusy
-                              ? null
-                              : _httpRunning
-                              ? _stopHttpServer
-                              : _startHttpServer,
-                          icon: Icon(
-                            _httpRunning
-                                ? Icons.stop_circle_outlined
-                                : Icons.play_circle_outline,
-                          ),
-                          label: Text(
-                            _httpBusy
-                                ? 'Please wait...'
-                                : _httpRunning
-                                ? 'Stop HTTP server'
-                                : 'Start HTTP server',
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Text(
                           'FTP server',
                           style: Theme.of(context).textTheme.titleLarge,
                         ),
@@ -670,7 +411,9 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
                         ],
                         const SizedBox(height: 8),
                         const Text(
-                          'FTP runs independently from the HTTP download server. '
+                          'Send download jobs through the FTP .receiver/jobs folder. '
+                          'Read battery and server status from .receiver/status.json, '
+                          'and download job results from .receiver/results. '
                           'For Xiaomi/MIUI, allow Autostart and set Battery saver to No restrictions. '
                           'FTP is unencrypted; use a trusted network.',
                           style: TextStyle(color: Colors.deepOrange),
@@ -698,12 +441,6 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
                       ],
                     ),
                   ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  _lastEvent,
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.blueGrey),
                 ),
               ],
             ),

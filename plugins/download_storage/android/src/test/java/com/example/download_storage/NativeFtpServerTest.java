@@ -17,6 +17,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -94,6 +95,71 @@ public final class NativeFtpServerTest {
         assertFalse(server.isRunning());
     }
 
+    @Test
+    public void notifiesListenerAfterStoredFileIsPublished() throws Exception {
+        FakeStorage storage = new FakeStorage();
+        AtomicReference<String> publishedPath = new AtomicReference<>();
+        NativeFtpServer server = new NativeFtpServer(
+                storage,
+                new NativeFtpServer.Listener() {
+                    @Override
+                    public void onStatus(boolean running, int port, String message) {
+                    }
+
+                    @Override
+                    public void onFilePublished(String path) {
+                        publishedPath.set(path);
+                    }
+                },
+                true,
+                0,
+                0,
+                0,
+                0
+        );
+
+        int port = server.start();
+        try (Socket control = new Socket("127.0.0.1", port)) {
+            control.setSoTimeout(3000);
+            BufferedReader replies = new BufferedReader(new InputStreamReader(
+                    control.getInputStream(),
+                    StandardCharsets.UTF_8
+            ));
+            BufferedWriter commands = new BufferedWriter(new OutputStreamWriter(
+                    control.getOutputStream(),
+                    StandardCharsets.UTF_8
+            ));
+            assertEquals("220 Media FTP service ready", replies.readLine());
+            assertEquals("331 Password required", command(commands, replies, "USER test-user"));
+            assertEquals("230 Login successful", command(commands, replies, "PASS test-password"));
+
+            String passiveReply = command(commands, replies, "EPSV");
+            Matcher passivePort = Pattern.compile("\\|\\|\\|(\\d+)\\|\\)")
+                    .matcher(passiveReply);
+            assertTrue(passivePort.find());
+
+            send(commands, "STOR .receiver/jobs/job_1.json");
+            assertEquals("150 Opening binary data connection", replies.readLine());
+            try (Socket data = new Socket(
+                    "127.0.0.1",
+                    Integer.parseInt(passivePort.group(1))
+            )) {
+                data.getOutputStream().write("{\"url\":\"https://example.test/a.mp4\"}"
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            assertEquals("226 Transfer complete", replies.readLine());
+            assertEquals(".receiver/jobs/job_1.json", publishedPath.get());
+            assertEquals(".receiver/jobs/job_1.json", storage.lastStoredPath);
+            assertEquals(
+                    "{\"url\":\"https://example.test/a.mp4\"}",
+                    storage.lastStoredContent
+            );
+            assertEquals("221 Goodbye", command(commands, replies, "QUIT"));
+        } finally {
+            server.stop();
+        }
+    }
+
     private static String command(
             BufferedWriter commands,
             BufferedReader replies,
@@ -112,7 +178,10 @@ public final class NativeFtpServerTest {
     private static final class FakeStorage implements NativeFtpServer.Storage {
         private final Map<Integer, ByteArrayInputStream> readers = new HashMap<>();
         private final Map<Integer, ByteArrayOutputStream> writers = new HashMap<>();
+        private final Map<Integer, String> writerPaths = new HashMap<>();
         private int nextId;
+        String lastStoredPath;
+        String lastStoredContent;
 
         @Override
         public Map<String, String> getCredentials() {
@@ -173,6 +242,7 @@ public final class NativeFtpServerTest {
         public int startWriting(String path, boolean append, long offset) {
             int id = ++nextId;
             writers.put(id, new ByteArrayOutputStream());
+            writerPaths.put(id, path);
             return id;
         }
 
@@ -183,12 +253,15 @@ public final class NativeFtpServerTest {
 
         @Override
         public void finishWriting(int writerId) {
-            writers.remove(writerId);
+            ByteArrayOutputStream writer = writers.remove(writerId);
+            lastStoredPath = writerPaths.remove(writerId);
+            lastStoredContent = new String(writer.toByteArray(), StandardCharsets.UTF_8);
         }
 
         @Override
         public void cancelWriting(int writerId) {
             writers.remove(writerId);
+            writerPaths.remove(writerId);
         }
 
         @Override

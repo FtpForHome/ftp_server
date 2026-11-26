@@ -1,13 +1,6 @@
 package com.example.download_storage;
 
-import android.app.ActivityManager;
-import android.app.ApplicationExitInfo;
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
-import android.app.PendingIntent;
 import android.content.Context;
-import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -57,12 +50,6 @@ public final class DownloadStoragePlugin implements
     private static final String FTP_USERNAME_KEY = "ftp_username";
     private static final String FTP_PASSWORD_KEY = "ftp_password";
     private static final String FTP_ENABLED_KEY = "ftp_enabled";
-    private static final String HTTP_ENABLED_KEY = "http_enabled";
-    private static final String RECEIVER_SERVICE_RUNNING_KEY = "receiver_service_running";
-    private static final String RECEIVER_SERVICE_STARTED_AT_KEY = "receiver_service_started_at";
-    private static final String RECEIVER_SERVICE_HEARTBEAT_AT_KEY = "receiver_service_heartbeat_at";
-    private static final String HTTP_NOTIFICATION_CHANNEL_ID = "http_download_server";
-    private static final int HTTP_NOTIFICATION_ID = 112233;
     private static final String DIAGNOSTIC_LOG_FILE = "receiver_diagnostics.log";
     private static final int MAX_DIAGNOSTIC_LOG_BYTES = 512 * 1024;
     private static final Object DIAGNOSTIC_LOG_LOCK = new Object();
@@ -161,45 +148,6 @@ public final class DownloadStoragePlugin implements
                         Context.MODE_PRIVATE
                 ).getBoolean(FTP_ENABLED_KEY, false));
                 break;
-            case "isHttpEnabled":
-                runIo(result, () -> context.getSharedPreferences(
-                        PREFERENCES,
-                        Context.MODE_PRIVATE
-                ).getBoolean(HTTP_ENABLED_KEY, false));
-                break;
-            case "setHttpEnabled":
-                Boolean httpEnabled = call.argument("enabled");
-                if (httpEnabled == null) {
-                    result.error("invalid_state", "An HTTP enabled state is required.", null);
-                } else {
-                    runIo(result, () -> {
-                        boolean saved = context.getSharedPreferences(
-                                PREFERENCES,
-                                Context.MODE_PRIVATE
-                        ).edit().putBoolean(HTTP_ENABLED_KEY, httpEnabled).commit();
-                        if (!saved) {
-                            throw new IllegalStateException(
-                                    "Could not save the HTTP server state."
-                            );
-                        }
-                        return null;
-                    });
-                }
-                break;
-            case "setHttpNotificationInfo":
-                String httpTitle = call.argument("title");
-                String httpContent = call.argument("content");
-                if (httpTitle == null || httpContent == null) {
-                    result.error(
-                            "invalid_notification",
-                            "HTTP notification title and content are required.",
-                            null
-                    );
-                } else {
-                    updateHttpNotification(httpTitle, httpContent);
-                    result.success(null);
-                }
-                break;
             case "setFtpEnabled":
                 Boolean enabled = call.argument("enabled");
                 if (enabled == null) {
@@ -275,33 +223,6 @@ public final class DownloadStoragePlugin implements
                     clearDiagnosticLogs();
                     return null;
                 });
-                break;
-            case "getReceiverServiceRunState":
-                runIo(result, this::getReceiverServiceRunState);
-                break;
-            case "setReceiverServiceRunning":
-                Boolean receiverServiceRunning = call.argument("running");
-                if (receiverServiceRunning == null) {
-                    result.error(
-                            "invalid_state",
-                            "A receiver service state is required.",
-                            null
-                    );
-                } else {
-                    runIo(result, () -> {
-                        setReceiverServiceRunning(receiverServiceRunning);
-                        return null;
-                    });
-                }
-                break;
-            case "updateReceiverServiceHeartbeat":
-                runIo(result, () -> {
-                    updateReceiverServiceHeartbeat();
-                    return null;
-                });
-                break;
-            case "getLastProcessExitInfo":
-                runIo(result, this::getLastProcessExitInfo);
                 break;
             case "getDiagnosticSystemInfo":
                 runIo(result, this::getDiagnosticSystemInfo);
@@ -450,63 +371,6 @@ public final class DownloadStoragePlugin implements
             ));
             return status;
         }
-
-    private void updateHttpNotification(String title, String content) {
-        createHttpNotificationChannel();
-        Intent stopIntent = new Intent(context, HttpNotificationActionReceiver.class)
-                .setAction(HttpNotificationActionReceiver.ACTION_STOP_HTTP);
-        int pendingIntentFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            pendingIntentFlags |= PendingIntent.FLAG_IMMUTABLE;
-        }
-        PendingIntent stopPendingIntent = PendingIntent.getBroadcast(
-                context,
-                2,
-                stopIntent,
-                pendingIntentFlags
-        );
-        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                ? new Notification.Builder(context, HTTP_NOTIFICATION_CHANNEL_ID)
-                : new Notification.Builder(context);
-        Notification notification = builder
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle(title)
-                .setContentText(content)
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .addAction(
-                        android.R.drawable.ic_media_pause,
-                        "Stop HTTP server",
-                        stopPendingIntent
-                )
-                .build();
-        NotificationManager manager = (NotificationManager) context.getSystemService(
-                Context.NOTIFICATION_SERVICE
-        );
-        if (manager == null) {
-            throw new IllegalStateException("Android notification service is unavailable.");
-        }
-        manager.notify(HTTP_NOTIFICATION_ID, notification);
-    }
-
-    private void createHttpNotificationChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return;
-        }
-        NotificationChannel channel = new NotificationChannel(
-                HTTP_NOTIFICATION_CHANNEL_ID,
-                "HTTP download server",
-                NotificationManager.IMPORTANCE_LOW
-        );
-        channel.setDescription("Shows the status of the HTTP download server.");
-        NotificationManager manager = (NotificationManager) context.getSystemService(
-                Context.NOTIFICATION_SERVICE
-        );
-        if (manager == null) {
-            throw new IllegalStateException("Android notification service is unavailable.");
-        }
-        manager.createNotificationChannel(channel);
-    }
 
     NativeFtpServer.Storage nativeFtpStorage() {
             return new NativeFtpServer.Storage() {
@@ -788,92 +652,6 @@ public final class DownloadStoragePlugin implements
         }
     }
 
-    private Map<String, Object> getReceiverServiceRunState() {
-        android.content.SharedPreferences preferences = context.getSharedPreferences(
-                PREFERENCES,
-                Context.MODE_PRIVATE
-        );
-        Map<String, Object> state = new HashMap<>();
-        state.put(
-                "running",
-                preferences.getBoolean(RECEIVER_SERVICE_RUNNING_KEY, false)
-        );
-        state.put(
-                "startedAtMs",
-                preferences.getLong(RECEIVER_SERVICE_STARTED_AT_KEY, 0L)
-        );
-        state.put(
-                "heartbeatAtMs",
-                preferences.getLong(RECEIVER_SERVICE_HEARTBEAT_AT_KEY, 0L)
-        );
-        return state;
-    }
-
-    private void setReceiverServiceRunning(boolean running) throws IOException {
-        android.content.SharedPreferences.Editor editor = context.getSharedPreferences(
-                PREFERENCES,
-                Context.MODE_PRIVATE
-        ).edit().putBoolean(RECEIVER_SERVICE_RUNNING_KEY, running);
-        if (running) {
-            long now = System.currentTimeMillis();
-            editor.putLong(RECEIVER_SERVICE_STARTED_AT_KEY, now);
-            editor.putLong(RECEIVER_SERVICE_HEARTBEAT_AT_KEY, now);
-        } else {
-            editor.remove(RECEIVER_SERVICE_STARTED_AT_KEY);
-            editor.remove(RECEIVER_SERVICE_HEARTBEAT_AT_KEY);
-        }
-        if (!editor.commit()) {
-            throw new IOException("Could not save the receiver service marker.");
-        }
-    }
-
-    private void updateReceiverServiceHeartbeat() throws IOException {
-        android.content.SharedPreferences preferences = context.getSharedPreferences(
-                PREFERENCES,
-                Context.MODE_PRIVATE
-        );
-        if (preferences.getBoolean(RECEIVER_SERVICE_RUNNING_KEY, false)
-                && !preferences.edit()
-                        .putLong(
-                                RECEIVER_SERVICE_HEARTBEAT_AT_KEY,
-                                System.currentTimeMillis()
-                        )
-                        .commit()) {
-            throw new IOException("Could not save the receiver service heartbeat.");
-        }
-    }
-
-    private Map<String, Object> getLastProcessExitInfo() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return null;
-        }
-        ActivityManager activityManager = (ActivityManager) context.getSystemService(
-                Context.ACTIVITY_SERVICE
-        );
-        if (activityManager == null) {
-            return null;
-        }
-        List<ApplicationExitInfo> exitInfos = activityManager.getHistoricalProcessExitReasons(
-                context.getPackageName(),
-                0,
-                1
-        );
-        if (exitInfos == null || exitInfos.isEmpty()) {
-            return null;
-        }
-        ApplicationExitInfo exitInfo = exitInfos.get(0);
-        Map<String, Object> details = new HashMap<>();
-        details.put("timestampMs", exitInfo.getTimestamp());
-        details.put("reason", processExitReasonName(exitInfo.getReason()));
-        details.put("description", exitInfo.getDescription());
-        details.put("processName", exitInfo.getProcessName());
-        details.put("importance", exitInfo.getImportance());
-        details.put("status", exitInfo.getStatus());
-        details.put("pssKb", exitInfo.getPss());
-        details.put("rssKb", exitInfo.getRss());
-        return details;
-    }
-
     private Map<String, Object> getDiagnosticSystemInfo() {
         Map<String, Object> details = new HashMap<>();
         details.put("platform", "Android");
@@ -882,39 +660,6 @@ public final class DownloadStoragePlugin implements
         details.put("manufacturer", Build.MANUFACTURER);
         details.put("model", Build.MODEL);
         return details;
-    }
-
-    private String processExitReasonName(int reason) {
-        switch (reason) {
-            case ApplicationExitInfo.REASON_EXIT_SELF:
-                return "exit_self";
-            case ApplicationExitInfo.REASON_SIGNALED:
-                return "signaled";
-            case ApplicationExitInfo.REASON_LOW_MEMORY:
-                return "low_memory";
-            case ApplicationExitInfo.REASON_CRASH:
-                return "crash";
-            case ApplicationExitInfo.REASON_CRASH_NATIVE:
-                return "native_crash";
-            case ApplicationExitInfo.REASON_ANR:
-                return "anr";
-            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE:
-                return "initialization_failure";
-            case ApplicationExitInfo.REASON_PERMISSION_CHANGE:
-                return "permission_change";
-            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE:
-                return "excessive_resource_usage";
-            case ApplicationExitInfo.REASON_USER_REQUESTED:
-                return "user_requested";
-            case ApplicationExitInfo.REASON_USER_STOPPED:
-                return "user_stopped";
-            case ApplicationExitInfo.REASON_DEPENDENCY_DIED:
-                return "dependency_died";
-            case ApplicationExitInfo.REASON_OTHER:
-                return "other";
-            default:
-                return "unknown_" + reason;
-        }
     }
 
     private void runIo(MethodChannel.Result result, IoOperation operation) {

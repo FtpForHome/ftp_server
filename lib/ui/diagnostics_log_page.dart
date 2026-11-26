@@ -109,8 +109,8 @@ class _DiagnosticsLogPageState extends State<DiagnosticsLogPage> {
           const Padding(
             padding: EdgeInsets.fromLTRB(16, 12, 16, 8),
             child: Text(
-              'Logs include server lifecycle, periodic health checks, and Android '
-              'process-exit reasons when available. The list refreshes automatically. '
+              'Logs include native FTP server lifecycle and download-job events. '
+              'The list refreshes automatically. '
               'Copy the logs and paste them into your debugging conversation.',
             ),
           ),

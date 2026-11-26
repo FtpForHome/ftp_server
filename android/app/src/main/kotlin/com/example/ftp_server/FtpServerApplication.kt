@@ -1,8 +1,6 @@
 package com.example.ftp_server
 
 import android.app.Application
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -103,17 +101,6 @@ class FtpServerApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                "http_download_server",
-                "HTTP download server",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Shows the status of the HTTP download server."
-            }
-            getSystemService(NotificationManager::class.java)
-                .createNotificationChannel(channel)
-        }
         persistBatterySnapshot(this)
         ContextCompat.registerReceiver(
             this,

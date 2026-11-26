@@ -1,6 +1,8 @@
 # ftp_server
 
-A new Flutter project.
+Android FTP receiver with a native foreground service. Flutter is used for the
+settings UI; FTP, download-job processing, and battery snapshots are handled by
+native Android code.
 
 ## Dart FTP protocol soak test
 
@@ -20,22 +22,32 @@ Remove-Item Env:FTP_SOAK_DURATION
 Use `'1d'` instead of `'1h'` for a 24-hour soak. The test is skipped by default
 so regular test runs do not block for hours.
 
-## Independent Android servers
+## Native FTP download jobs
 
-On Android, the native FTP service owns the FTP sockets and has its own ongoing
-notification and Stop FTP Server action. The HTTP download listener runs as a
-separate foreground service with an HTTP-only notification and Stop HTTP Server
-action. Each server can be started or stopped independently from the home page.
-The FTP service uses a Wi-Fi lock and records native FTP start, stop, and failure
-events in Diagnostics. Android or device-vendor process management can still
-stop a foreground service; verify behavior on the target phone with real clients
-and long unattended runs.
+There is no local HTTP download listener. After authenticating to FTP, clients
+can use the virtual `/.receiver/` folder:
+
+- Upload a UTF-8 JSON job to `.receiver/jobs/<id>.json`, for example
+  `{"id":"job_123","url":"https://example.test/video.mp4","fileName":"video.mp4"}`.
+- Read `.receiver/results/<id>.json` for `queued`, `running`, `completed`, or
+  `failed` status and download details.
+- Read `.receiver/status.json` on demand for the FTP port/state and the latest
+  battery snapshot.
+
+Job IDs may contain letters, digits, `_`, and `-` (up to 64 characters). Job
+uploads are limited to 32 KB. The native service processes one download at a
+time, streams it into the configured download folder, and retains job/result
+records for up to 30 days. Only HTTP(S) download URLs are accepted. The app's
+FTP service owns its sockets and has an ongoing notification with a Stop FTP
+Server action. FTP is unencrypted; use it only on a trusted network.
+
+The service uses a Wi-Fi lock and records native FTP and download events in
+Diagnostics. Android or device-vendor process management can still stop a
+foreground service; verify behavior on the target phone with real clients and
+long unattended runs.
 
 ## App diagnostics
 
 Open the receipt icon in the home-page app bar to view or copy persistent
-diagnostic logs. The receiver records startup/shutdown events, server errors,
-one-minute health checks, and Android process-exit details when Android provides
-them. Unexpected service loss is recorded when the app detects it on the next
-check or restart. The exact cause may be unavailable if Android does not report
-a matching process exit.
+diagnostic logs. The app records native FTP and download job events, storage
+errors, and Android process-exit details when Android provides them.

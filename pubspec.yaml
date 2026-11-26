@@ -7,12 +7,10 @@ environment:
   sdk: ^3.14.0
 
 dependencies:
-  dio: ^5.11.1
   download_storage:
     path: plugins/download_storage
   flutter:
     sdk: flutter
-  flutter_background_service: ^5.1.0
   material_ui: ^1.1.0
 
 dev_dependencies:
