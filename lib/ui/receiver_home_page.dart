@@ -7,8 +7,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app_config.dart';
 import '../models/battery_info.dart';
+import '../services/diagnostics_log_service.dart';
 import '../services/ftp_server.dart';
 import '../utils/network_utils.dart';
+import 'diagnostics_log_page.dart';
 
 class _ReceiverLogo extends StatelessWidget {
   const _ReceiverLogo();
@@ -97,9 +99,12 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
   bool _ftpRunning = false;
   bool _ftpBusy = false;
   bool _isChoosingDirectory = false;
+  bool _checkingService = false;
+  bool _serviceUnavailableNoted = false;
   StreamSubscription<Map<String, dynamic>?>? _statusSub;
   StreamSubscription<Map<String, dynamic>?>? _ftpStatusSub;
   Timer? _batteryTimer;
+  Timer? _serviceWatchdogTimer;
 
   @override
   void initState() {
@@ -126,6 +131,10 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
       const Duration(seconds: 10),
       (_) => _refreshBatteryInfo(),
     );
+    _serviceWatchdogTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => _checkReceiverService(),
+    );
   }
 
   @override
@@ -134,6 +143,7 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
     _statusSub?.cancel();
     _ftpStatusSub?.cancel();
     _batteryTimer?.cancel();
+    _serviceWatchdogTimer?.cancel();
     super.dispose();
   }
 
@@ -194,15 +204,62 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
         _ftpBusy = enabled == true;
       });
       final service = FlutterBackgroundService();
-      if (enabled == true && !await service.isRunning()) {
+      final serviceRunning = await service.isRunning();
+      if (enabled == true && !serviceRunning) {
+        _serviceUnavailableNoted =
+            await DiagnosticsLogService.recordUnexpectedStopIfMarked();
         await service.startService();
-      } else if (await service.isRunning()) {
+      } else if (serviceRunning) {
+        _serviceUnavailableNoted = false;
         service.invoke('getFtpStatus');
+      } else {
+        await DiagnosticsLogService.markServiceRunning(false);
       }
     } on PlatformException catch (error) {
       if (mounted) {
         setState(() => _ftpStatusText = 'FTP unavailable: ${error.message}');
       }
+    }
+  }
+
+  Future<void> _checkReceiverService() async {
+    if (_checkingService) return;
+    _checkingService = true;
+    try {
+      final enabled = await downloadStorageChannel.invokeMethod<bool>(
+        'isFtpEnabled',
+      );
+      if (enabled != true) {
+        _serviceUnavailableNoted = false;
+        return;
+      }
+
+      final running = await FlutterBackgroundService().isRunning();
+      if (running) {
+        _serviceUnavailableNoted = false;
+        return;
+      }
+      if (_serviceUnavailableNoted) return;
+
+      final logged = await DiagnosticsLogService.recordUnexpectedStopIfMarked();
+      _serviceUnavailableNoted = true;
+      if (mounted) {
+        setState(() {
+          _ftpRunning = false;
+          _ftpBusy = false;
+          _ftpPort = null;
+          _ftpStatusText = logged
+              ? 'Receiver service stopped unexpectedly; diagnostics recorded.'
+              : 'Receiver service is not running while FTP is enabled.';
+        });
+      }
+    } on PlatformException catch (error) {
+      await DiagnosticsLogService.record(
+        'receiver_watchdog_check_failed',
+        details: {'error': error.message ?? error.code},
+      );
+    } finally {
+      _checkingService = false;
     }
   }
 
@@ -266,6 +323,13 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
       if (await service.isRunning()) {
         service.invoke('stopServers');
       } else {
+        await DiagnosticsLogService.record(
+          'servers_stop_requested',
+          details: {
+            'reason': 'Stop requested by the user while the receiver service was not running.',
+          },
+        );
+        await DiagnosticsLogService.markServiceRunning(false);
         await downloadStorageChannel.invokeMethod<void>('setFtpEnabled', {
           'enabled': false,
         });
@@ -349,7 +413,22 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
               '(alternate ${FtpServer.alternateControlPort})'
         : 'ftp://${_ftpAddress!}:$_ftpPort/';
     return Scaffold(
-      appBar: AppBar(title: const Text('Old Phone Receiver')),
+      appBar: AppBar(
+        title: const Text('Old Phone Receiver'),
+        actions: [
+          IconButton(
+            tooltip: 'App diagnostics',
+            icon: const Icon(Icons.receipt_long_outlined),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const DiagnosticsLogPage(),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Center(

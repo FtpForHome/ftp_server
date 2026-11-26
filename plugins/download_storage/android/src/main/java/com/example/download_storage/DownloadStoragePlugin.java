@@ -1,5 +1,7 @@
 package com.example.download_storage;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
@@ -13,6 +15,7 @@ import android.webkit.MimeTypeMap;
 import androidx.annotation.NonNull;
 
 import java.io.File;
+import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -27,6 +30,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -42,6 +46,12 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
     private static final String FTP_USERNAME_KEY = "ftp_username";
     private static final String FTP_PASSWORD_KEY = "ftp_password";
     private static final String FTP_ENABLED_KEY = "ftp_enabled";
+    private static final String RECEIVER_SERVICE_RUNNING_KEY = "receiver_service_running";
+    private static final String RECEIVER_SERVICE_STARTED_AT_KEY = "receiver_service_started_at";
+    private static final String RECEIVER_SERVICE_HEARTBEAT_AT_KEY = "receiver_service_heartbeat_at";
+    private static final String DIAGNOSTIC_LOG_FILE = "receiver_diagnostics.log";
+    private static final int MAX_DIAGNOSTIC_LOG_BYTES = 512 * 1024;
+    private static final Object DIAGNOSTIC_LOG_LOCK = new Object();
 
     private static final class ActiveWriter {
         final Uri treeUri;
@@ -146,6 +156,56 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
                         return null;
                     });
                 }
+                break;
+            case "appendDiagnosticLog":
+                String diagnosticEntry = call.argument("entry");
+                if (diagnosticEntry == null || diagnosticEntry.isEmpty()) {
+                    result.error("invalid_log_entry", "A diagnostic log entry is required.", null);
+                } else {
+                    runIo(result, () -> {
+                        appendDiagnosticLog(diagnosticEntry);
+                        return null;
+                    });
+                }
+                break;
+            case "getDiagnosticLogs":
+                runIo(result, this::getDiagnosticLogs);
+                break;
+            case "clearDiagnosticLogs":
+                runIo(result, () -> {
+                    clearDiagnosticLogs();
+                    return null;
+                });
+                break;
+            case "getReceiverServiceRunState":
+                runIo(result, this::getReceiverServiceRunState);
+                break;
+            case "setReceiverServiceRunning":
+                Boolean receiverServiceRunning = call.argument("running");
+                if (receiverServiceRunning == null) {
+                    result.error(
+                            "invalid_state",
+                            "A receiver service state is required.",
+                            null
+                    );
+                } else {
+                    runIo(result, () -> {
+                        setReceiverServiceRunning(receiverServiceRunning);
+                        return null;
+                    });
+                }
+                break;
+            case "updateReceiverServiceHeartbeat":
+                runIo(result, () -> {
+                    updateReceiverServiceHeartbeat();
+                    return null;
+                });
+                break;
+            case "getLastProcessExitInfo":
+                runIo(result, this::getLastProcessExitInfo);
+                break;
+            case "getDiagnosticSystemInfo":
+                runIo(result, this::getDiagnosticSystemInfo);
                 break;
             case "listDirectory":
                 String directoryPath = call.argument("path");
@@ -274,6 +334,187 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
                 break;
             default:
                 result.notImplemented();
+        }
+    }
+
+    private void appendDiagnosticLog(String entry) throws IOException {
+        byte[] bytes = (entry.replace('\r', ' ').replace('\n', ' ') + "\n")
+                .getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_DIAGNOSTIC_LOG_BYTES) {
+            throw new IOException("Diagnostic log entry is too large.");
+        }
+        synchronized (DIAGNOSTIC_LOG_LOCK) {
+            File file = new File(context.getFilesDir(), DIAGNOSTIC_LOG_FILE);
+            if (file.length() + bytes.length > MAX_DIAGNOSTIC_LOG_BYTES) {
+                try (FileOutputStream output = new FileOutputStream(file, false)) {
+                    output.write(
+                            "{\"event\":\"log_rotated\",\"message\":\"Older entries were removed.\"}\n"
+                                    .getBytes(StandardCharsets.UTF_8)
+                    );
+                }
+            }
+            try (FileOutputStream output = new FileOutputStream(file, true)) {
+                output.write(bytes);
+                output.getFD().sync();
+            }
+        }
+    }
+
+    private String getDiagnosticLogs() throws IOException {
+        synchronized (DIAGNOSTIC_LOG_LOCK) {
+            File file = new File(context.getFilesDir(), DIAGNOSTIC_LOG_FILE);
+            if (!file.exists()) {
+                return "";
+            }
+            try (FileInputStream input = new FileInputStream(file);
+                 ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, count);
+                }
+                return output.toString(StandardCharsets.UTF_8.name());
+            }
+        }
+    }
+
+    private void clearDiagnosticLogs() throws IOException {
+        synchronized (DIAGNOSTIC_LOG_LOCK) {
+            try (FileOutputStream output = new FileOutputStream(
+                    new File(context.getFilesDir(), DIAGNOSTIC_LOG_FILE),
+                    false
+            )) {
+                output.getFD().sync();
+            }
+        }
+    }
+
+    private Map<String, Object> getReceiverServiceRunState() {
+        android.content.SharedPreferences preferences = context.getSharedPreferences(
+                PREFERENCES,
+                Context.MODE_PRIVATE
+        );
+        Map<String, Object> state = new HashMap<>();
+        state.put(
+                "running",
+                preferences.getBoolean(RECEIVER_SERVICE_RUNNING_KEY, false)
+        );
+        state.put(
+                "startedAtMs",
+                preferences.getLong(RECEIVER_SERVICE_STARTED_AT_KEY, 0L)
+        );
+        state.put(
+                "heartbeatAtMs",
+                preferences.getLong(RECEIVER_SERVICE_HEARTBEAT_AT_KEY, 0L)
+        );
+        return state;
+    }
+
+    private void setReceiverServiceRunning(boolean running) throws IOException {
+        android.content.SharedPreferences.Editor editor = context.getSharedPreferences(
+                PREFERENCES,
+                Context.MODE_PRIVATE
+        ).edit().putBoolean(RECEIVER_SERVICE_RUNNING_KEY, running);
+        if (running) {
+            long now = System.currentTimeMillis();
+            editor.putLong(RECEIVER_SERVICE_STARTED_AT_KEY, now);
+            editor.putLong(RECEIVER_SERVICE_HEARTBEAT_AT_KEY, now);
+        } else {
+            editor.remove(RECEIVER_SERVICE_STARTED_AT_KEY);
+            editor.remove(RECEIVER_SERVICE_HEARTBEAT_AT_KEY);
+        }
+        if (!editor.commit()) {
+            throw new IOException("Could not save the receiver service marker.");
+        }
+    }
+
+    private void updateReceiverServiceHeartbeat() throws IOException {
+        android.content.SharedPreferences preferences = context.getSharedPreferences(
+                PREFERENCES,
+                Context.MODE_PRIVATE
+        );
+        if (preferences.getBoolean(RECEIVER_SERVICE_RUNNING_KEY, false)
+                && !preferences.edit()
+                        .putLong(
+                                RECEIVER_SERVICE_HEARTBEAT_AT_KEY,
+                                System.currentTimeMillis()
+                        )
+                        .commit()) {
+            throw new IOException("Could not save the receiver service heartbeat.");
+        }
+    }
+
+    private Map<String, Object> getLastProcessExitInfo() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return null;
+        }
+        ActivityManager activityManager = (ActivityManager) context.getSystemService(
+                Context.ACTIVITY_SERVICE
+        );
+        if (activityManager == null) {
+            return null;
+        }
+        List<ApplicationExitInfo> exitInfos = activityManager.getHistoricalProcessExitReasons(
+                context.getPackageName(),
+                0,
+                1
+        );
+        if (exitInfos == null || exitInfos.isEmpty()) {
+            return null;
+        }
+        ApplicationExitInfo exitInfo = exitInfos.get(0);
+        Map<String, Object> details = new HashMap<>();
+        details.put("timestampMs", exitInfo.getTimestamp());
+        details.put("reason", processExitReasonName(exitInfo.getReason()));
+        details.put("description", exitInfo.getDescription());
+        details.put("processName", exitInfo.getProcessName());
+        details.put("importance", exitInfo.getImportance());
+        details.put("status", exitInfo.getStatus());
+        details.put("pssKb", exitInfo.getPss());
+        details.put("rssKb", exitInfo.getRss());
+        return details;
+    }
+
+    private Map<String, Object> getDiagnosticSystemInfo() {
+        Map<String, Object> details = new HashMap<>();
+        details.put("platform", "Android");
+        details.put("androidRelease", Build.VERSION.RELEASE);
+        details.put("sdkInt", Build.VERSION.SDK_INT);
+        details.put("manufacturer", Build.MANUFACTURER);
+        details.put("model", Build.MODEL);
+        return details;
+    }
+
+    private String processExitReasonName(int reason) {
+        switch (reason) {
+            case ApplicationExitInfo.REASON_EXIT_SELF:
+                return "exit_self";
+            case ApplicationExitInfo.REASON_SIGNALED:
+                return "signaled";
+            case ApplicationExitInfo.REASON_LOW_MEMORY:
+                return "low_memory";
+            case ApplicationExitInfo.REASON_CRASH:
+                return "crash";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE:
+                return "native_crash";
+            case ApplicationExitInfo.REASON_ANR:
+                return "anr";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE:
+                return "initialization_failure";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE:
+                return "permission_change";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE:
+                return "excessive_resource_usage";
+            case ApplicationExitInfo.REASON_USER_REQUESTED:
+                return "user_requested";
+            case ApplicationExitInfo.REASON_USER_STOPPED:
+                return "user_stopped";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED:
+                return "dependency_died";
+            case ApplicationExitInfo.REASON_OTHER:
+                return "other";
+            default:
+                return "unknown_" + reason;
         }
     }
 

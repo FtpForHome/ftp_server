@@ -65,6 +65,14 @@ class FtpServer {
           onError: (Object error, StackTrace stackTrace) {
             _onStatus('FTP listener error: $error');
           },
+          onDone: () {
+            if (!identical(_server, server)) return;
+            _server = null;
+            _port = null;
+            _username = null;
+            _password = null;
+            _onStatus('FTP listener closed unexpectedly.');
+          },
         );
         _onStatus('FTP server running on port $port.');
         return;

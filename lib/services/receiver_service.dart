@@ -10,6 +10,7 @@ import 'package:flutter_background_service/flutter_background_service.dart';
 import '../app_config.dart';
 import '../models/battery_info.dart';
 import '../models/receiver_runtime_state.dart';
+import 'diagnostics_log_service.dart';
 import '../utils/network_utils.dart';
 import 'download_manager.dart';
 import 'ftp_server.dart';
@@ -89,6 +90,8 @@ Future<void> initReceiverService() async {
 @pragma('vm:entry-point')
 void onReceiverStart(ServiceInstance service) async {
   DartPluginRegistrant.ensureInitialized();
+  await DiagnosticsLogService.recordUnexpectedStopIfMarked();
+  await DiagnosticsLogService.record('receiver_service_entrypoint_started');
   final bool shouldRun;
   try {
     shouldRun =
@@ -100,10 +103,29 @@ void onReceiverStart(ServiceInstance service) async {
       'running': false,
       'port': null,
     });
+    await DiagnosticsLogService.record(
+      'receiver_service_start_failed',
+      details: {
+        'reason': 'Could not load the saved FTP enabled state.',
+        'error': error.message ?? error.code,
+      },
+    );
+    await DiagnosticsLogService.markServiceRunning(false);
     await service.stopSelf();
     return;
   }
+  await DiagnosticsLogService.markServiceRunning(true);
+  final systemInfo = await DiagnosticsLogService.readSystemInfo();
+  await DiagnosticsLogService.record(
+    'receiver_service_started',
+    details: {'ftpEnabled': shouldRun, ...systemInfo},
+  );
   if (!shouldRun) {
+    await DiagnosticsLogService.record(
+      'receiver_service_stopped',
+      details: {'reason': 'FTP was disabled when the service started.'},
+    );
+    await DiagnosticsLogService.markServiceRunning(false);
     await service.stopSelf();
     return;
   }
@@ -120,17 +142,40 @@ void onReceiverStart(ServiceInstance service) async {
   HttpServer? httpServer;
   RawDatagramSocket? udp;
   Timer? beaconTimer;
+  Timer? diagnosticsTimer;
   var servicesRunning = false;
   var stopping = false;
   Future<void> downloadQueue = Future<void>.value();
   final downloadTokens = <CancelToken>{};
 
   void publishFtpStatus(String text) {
+    final previousPort = runtimeState.ftpPort;
+    if (text == 'FTP listener closed unexpectedly.') {
+      servicesRunning = false;
+      unawaited(
+        DiagnosticsLogService.record(
+          'ftp_server_stopped_unexpectedly',
+          details: {'lastKnownPort': previousPort},
+        ),
+      );
+    }
     runtimeState
       ..ftpStatusText = text
       ..ftpPort = ftpServer.activePort;
+    unawaited(
+      DiagnosticsLogService.record(
+        'ftp_status',
+        details: {
+          'message': text,
+          'running': servicesRunning,
+          'port': ftpServer.activePort,
+        },
+      ),
+    );
     service.invoke('ftpStatus', {
-      'text': servicesRunning ? text : 'Starting HTTP and FTP servers...',
+      'text': !servicesRunning && text.startsWith('FTP server running on port ')
+          ? 'Starting HTTP and FTP servers...'
+          : text,
       'running': servicesRunning,
       'port': ftpServer.activePort,
     });
@@ -150,7 +195,8 @@ void onReceiverStart(ServiceInstance service) async {
   );
 
   service.on('startServers').listen((_) async {
-    if (stopping || !servicesRunning || httpServer == null) return;
+    if (stopping || httpServer == null) return;
+    await DiagnosticsLogService.record('servers_restart_requested');
     try {
       await ftpServer.start();
       await downloadStorageChannel.invokeMethod<void>('setFtpEnabled', {
@@ -162,15 +208,26 @@ void onReceiverStart(ServiceInstance service) async {
         'running': true,
         'port': ftpServer.activePort,
       });
-    } catch (error) {
+    } catch (error, stackTrace) {
+      await DiagnosticsLogService.record(
+        'ftp_restart_failed',
+        details: {'error': error.toString(), 'stackTrace': '$stackTrace'},
+      );
       publishFtpStatus('Could not start servers: $error');
     }
   });
 
   service.on('stopServers').listen((_) async {
     if (stopping) return;
+    await DiagnosticsLogService.record(
+      'servers_stop_requested',
+      details: {'reason': 'Stop requested by the user.'},
+    );
     stopping = true;
     servicesRunning = false;
+    await DiagnosticsLogService.markServiceRunning(false);
+    diagnosticsTimer?.cancel();
+    diagnosticsTimer = null;
     for (final token in downloadTokens) {
       token.cancel('Receiver services stopped by the user.');
     }
@@ -217,6 +274,10 @@ void onReceiverStart(ServiceInstance service) async {
         'port': null,
       });
     }
+    await DiagnosticsLogService.record(
+      'receiver_service_stopped',
+      details: {'reason': 'Stop requested by the user.', 'error': ?stopError},
+    );
     await service.stopSelf();
   });
 
@@ -447,8 +508,39 @@ void onReceiverStart(ServiceInstance service) async {
       req.response.statusCode = 404;
       await req.response.close();
     });
-  } catch (error) {
+
+    await DiagnosticsLogService.record(
+      'servers_started',
+      details: {
+        'httpPort': kHttpPort,
+        'ftpPort': ftpServer.activePort,
+        'rssBytes': ProcessInfo.currentRss,
+      },
+    );
+    diagnosticsTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      unawaited(DiagnosticsLogService.recordServiceHeartbeat());
+      unawaited(
+        DiagnosticsLogService.record(
+          'receiver_service_heartbeat',
+          details: {
+            'httpRunning': httpServer != null,
+            'ftpRunning': ftpServer.isRunning,
+            'ftpPort': ftpServer.activePort,
+            'rssBytes': ProcessInfo.currentRss,
+            'downloadQueuePending': downloadTokens.length,
+          },
+        ),
+      );
+    });
+  } catch (error, stackTrace) {
+    stopping = true;
     servicesRunning = false;
+    diagnosticsTimer?.cancel();
+    await DiagnosticsLogService.record(
+      'receiver_service_startup_failed',
+      details: {'error': error.toString(), 'stackTrace': '$stackTrace'},
+    );
+    await DiagnosticsLogService.markServiceRunning(false);
     await httpServer?.close(force: true);
     httpServer = null;
     udp?.close();
