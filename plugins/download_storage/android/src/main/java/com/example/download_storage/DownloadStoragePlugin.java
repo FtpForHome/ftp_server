@@ -5,6 +5,7 @@ import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
@@ -106,6 +107,7 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
 
     private Context context;
     private MethodChannel channel;
+    private WifiManager.WifiLock wifiLock;
 
     @Override
     public void onAttachedToEngine(@NonNull FlutterPluginBinding binding) {
@@ -156,6 +158,17 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
                         return null;
                     });
                 }
+                break;
+            case "acquireWifiLock":
+                try {
+                    result.success(acquireWifiLock());
+                } catch (IllegalStateException | SecurityException error) {
+                    result.error("wifi_lock_failed", error.getMessage(), null);
+                }
+                break;
+            case "releaseWifiLock":
+                releaseWifiLock();
+                result.success(null);
                 break;
             case "appendDiagnosticLog":
                 String diagnosticEntry = call.argument("entry");
@@ -334,6 +347,36 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
                 break;
             default:
                 result.notImplemented();
+        }
+    }
+
+    private String acquireWifiLock() {
+        if (wifiLock != null && wifiLock.isHeld()) {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? "full_low_latency"
+                    : "full_high_performance";
+        }
+        Object service = context.getSystemService(Context.WIFI_SERVICE);
+        if (!(service instanceof WifiManager)) {
+            throw new IllegalStateException("Wi-Fi service is unavailable.");
+        }
+        WifiManager wifiManager = (WifiManager) service;
+        int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+        wifiLock = wifiManager.createWifiLock(mode, "ftp_server:receiver");
+        wifiLock.setReferenceCounted(false);
+        wifiLock.acquire();
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? "full_low_latency"
+                : "full_high_performance";
+    }
+
+    private void releaseWifiLock() {
+        WifiManager.WifiLock lock = wifiLock;
+        wifiLock = null;
+        if (lock != null && lock.isHeld()) {
+            lock.release();
         }
     }
 
@@ -1311,6 +1354,7 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
 
     @Override
     public void onDetachedFromEngine(@NonNull FlutterPluginBinding binding) {
+        releaseWifiLock();
         channel.setMethodCallHandler(null);
         ioExecutor.execute(() -> {
             for (ActiveWriter writer : writers.values()) {

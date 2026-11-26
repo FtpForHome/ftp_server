@@ -249,6 +249,16 @@ void onReceiverStart(ServiceInstance service) async {
       stopError = 'FTP shutdown failed: $error';
     }
     try {
+      await downloadStorageChannel.invokeMethod<void>('releaseWifiLock');
+      await DiagnosticsLogService.record('wifi_lock_released');
+    } on PlatformException catch (error) {
+      stopError ??= 'Could not release Wi-Fi lock: ${error.message}';
+      await DiagnosticsLogService.record(
+        'wifi_lock_release_failed',
+        details: {'error': error.message ?? error.code},
+      );
+    }
+    try {
       await downloadStorageChannel.invokeMethod<void>('setFtpEnabled', {
         'enabled': false,
       });
@@ -316,6 +326,16 @@ void onReceiverStart(ServiceInstance service) async {
 
   // 1. UDP Broadcast Beacon so New Phone finds Old Phone automatically
   try {
+    final wifiLockMode = await downloadStorageChannel.invokeMethod<String>(
+      'acquireWifiLock',
+    );
+    if (wifiLockMode == null || wifiLockMode.isEmpty) {
+      throw StateError('Android did not report the active Wi-Fi lock mode.');
+    }
+    await DiagnosticsLogService.record(
+      'wifi_lock_acquired',
+      details: {'mode': wifiLockMode},
+    );
     await ftpServer.start();
     udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
     udp!.broadcastEnabled = true;
@@ -547,6 +567,15 @@ void onReceiverStart(ServiceInstance service) async {
     udp = null;
     beaconTimer?.cancel();
     beaconTimer = null;
+    try {
+      await downloadStorageChannel.invokeMethod<void>('releaseWifiLock');
+      await DiagnosticsLogService.record('wifi_lock_released');
+    } on PlatformException catch (error) {
+      await DiagnosticsLogService.record(
+        'wifi_lock_release_failed',
+        details: {'error': error.message ?? error.code},
+      );
+    }
     await ftpServer.stop();
     await downloadStorageChannel.invokeMethod<void>('setFtpEnabled', {
       'enabled': false,
