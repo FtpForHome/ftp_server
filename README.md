@@ -2,13 +2,12 @@
 
 A new Flutter project.
 
-## FTP server soak test
+## Dart FTP protocol soak test
 
-The opt-in soak test starts the FTP listener, keeps an authenticated control
-connection alive with `NOOP` heartbeats, and reconnects every ten minutes. It
-requires an available private IPv4 network interface and runs for the duration
-you select. This checks the Dart FTP listener and protocol; it does not simulate
-Android killing or suspending the background service.
+The opt-in test exercises the Dart FTP implementation with authenticated
+`NOOP` heartbeats and reconnects every ten minutes. It is a protocol regression
+test only; the Android app now runs FTP from a native foreground service, so this
+test does not exercise the production Android FTP server or Android lifecycle.
 
 In PowerShell, run it for one hour:
 
@@ -20,6 +19,17 @@ Remove-Item Env:FTP_SOAK_DURATION
 
 Use `'1d'` instead of `'1h'` for a 24-hour soak. The test is skipped by default
 so regular test runs do not block for hours.
+
+## Independent Android servers
+
+On Android, the native FTP service owns the FTP sockets and has its own ongoing
+notification and Stop FTP Server action. The HTTP download listener runs as a
+separate foreground service with an HTTP-only notification and Stop HTTP Server
+action. Each server can be started or stopped independently from the home page.
+The FTP service uses a Wi-Fi lock and records native FTP start, stop, and failure
+events in Diagnostics. Android or device-vendor process management can still
+stop a foreground service; verify behavior on the target phone with real clients
+and long unattended runs.
 
 ## App diagnostics
 

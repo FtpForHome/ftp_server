@@ -11,8 +11,6 @@ class ReceiverRuntimeState {
   bool isDownloading = false;
   String? activeFile;
   int? progressPct;
-  String ftpStatusText = 'FTP server stopped.';
-  int? ftpPort;
 
   void updateStatus(
     ServiceInstance service,

@@ -13,7 +13,6 @@ import '../models/receiver_runtime_state.dart';
 import 'diagnostics_log_service.dart';
 import '../utils/network_utils.dart';
 import 'download_manager.dart';
-import 'ftp_server.dart';
 
 int? _detectAndroidUserId() {
   try {
@@ -80,8 +79,10 @@ Future<void> initReceiverService() async {
       autoStartOnBoot: false,
       isForegroundMode: true,
       foregroundServiceTypes: [AndroidForegroundType.connectedDevice],
-      initialNotificationTitle: 'Media Receiver Active',
-      initialNotificationContent: 'HTTP and FTP servers are stopped.',
+      foregroundServiceNotificationId: 112233,
+      notificationChannelId: 'http_download_server',
+      initialNotificationTitle: 'HTTP download server',
+      initialNotificationContent: 'Starting HTTP download server...',
     ),
     iosConfiguration: IosConfiguration(autoStart: false),
   );
@@ -95,18 +96,17 @@ void onReceiverStart(ServiceInstance service) async {
   final bool shouldRun;
   try {
     shouldRun =
-        await downloadStorageChannel.invokeMethod<bool>('isFtpEnabled') ??
+        await downloadStorageChannel.invokeMethod<bool>('isHttpEnabled') ??
         false;
   } on PlatformException catch (error) {
-    service.invoke('ftpStatus', {
-      'text': 'Could not load server state: ${error.message}',
+    service.invoke('httpStatus', {
+      'text': 'Could not load HTTP server state: ${error.message}',
       'running': false,
-      'port': null,
     });
     await DiagnosticsLogService.record(
-      'receiver_service_start_failed',
+      'http_server_start_failed',
       details: {
-        'reason': 'Could not load the saved FTP enabled state.',
+        'reason': 'Could not load the saved HTTP enabled state.',
         'error': error.message ?? error.code,
       },
     );
@@ -117,13 +117,13 @@ void onReceiverStart(ServiceInstance service) async {
   await DiagnosticsLogService.markServiceRunning(true);
   final systemInfo = await DiagnosticsLogService.readSystemInfo();
   await DiagnosticsLogService.record(
-    'receiver_service_started',
-    details: {'ftpEnabled': shouldRun, ...systemInfo},
+    'http_server_service_started',
+    details: {'httpEnabled': shouldRun, ...systemInfo},
   );
   if (!shouldRun) {
     await DiagnosticsLogService.record(
-      'receiver_service_stopped',
-      details: {'reason': 'FTP was disabled when the service started.'},
+      'http_server_service_stopped',
+      details: {'reason': 'HTTP was disabled when the service started.'},
     );
     await DiagnosticsLogService.markServiceRunning(false);
     await service.stopSelf();
@@ -138,98 +138,39 @@ void onReceiverStart(ServiceInstance service) async {
     ),
   );
   final runtimeState = ReceiverRuntimeState();
-  late final FtpServer ftpServer;
   HttpServer? httpServer;
   RawDatagramSocket? udp;
   Timer? beaconTimer;
   Timer? diagnosticsTimer;
-  var servicesRunning = false;
+  var httpRunning = false;
   var stopping = false;
   Future<void> downloadQueue = Future<void>.value();
   final downloadTokens = <CancelToken>{};
 
-  void publishFtpStatus(String text) {
-    final previousPort = runtimeState.ftpPort;
-    if (text == 'FTP listener closed unexpectedly.') {
-      servicesRunning = false;
-      unawaited(
-        DiagnosticsLogService.record(
-          'ftp_server_stopped_unexpectedly',
-          details: {'lastKnownPort': previousPort},
-        ),
-      );
-    }
-    runtimeState
-      ..ftpStatusText = text
-      ..ftpPort = ftpServer.activePort;
+  void publishHttpStatus(String text, {required bool running}) {
     unawaited(
       DiagnosticsLogService.record(
-        'ftp_status',
-        details: {
-          'message': text,
-          'running': servicesRunning,
-          'port': ftpServer.activePort,
-        },
+        'http_status',
+        details: {'message': text, 'running': running},
       ),
     );
-    service.invoke('ftpStatus', {
-      'text': !servicesRunning && text.startsWith('FTP server running on port ')
-          ? 'Starting HTTP and FTP servers...'
-          : text,
-      'running': servicesRunning,
-      'port': ftpServer.activePort,
-    });
-    unawaited(
-      setServiceNotification(
-        service,
-        runtimeState,
-        'Media Receiver Active',
-        'HTTP $kHttpPort ready',
-      ),
-    );
+    service.invoke('httpStatus', {'text': text, 'running': running});
+    unawaited(setServiceNotification('HTTP download server', text));
   }
 
-  ftpServer = FtpServer(
-    storage: downloadStorageChannel,
-    onStatus: publishFtpStatus,
-  );
-
-  service.on('startServers').listen((_) async {
-    if (stopping || httpServer == null) return;
-    await DiagnosticsLogService.record('servers_restart_requested');
-    try {
-      await ftpServer.start();
-      await downloadStorageChannel.invokeMethod<void>('setFtpEnabled', {
-        'enabled': true,
-      });
-      servicesRunning = true;
-      service.invoke('ftpStatus', {
-        'text': 'HTTP and FTP servers running.',
-        'running': true,
-        'port': ftpServer.activePort,
-      });
-    } catch (error, stackTrace) {
-      await DiagnosticsLogService.record(
-        'ftp_restart_failed',
-        details: {'error': error.toString(), 'stackTrace': '$stackTrace'},
-      );
-      publishFtpStatus('Could not start servers: $error');
-    }
-  });
-
-  service.on('stopServers').listen((_) async {
+  Future<void> stopHttpServer() async {
     if (stopping) return;
     await DiagnosticsLogService.record(
-      'servers_stop_requested',
+      'http_server_stop_requested',
       details: {'reason': 'Stop requested by the user.'},
     );
     stopping = true;
-    servicesRunning = false;
+    httpRunning = false;
     await DiagnosticsLogService.markServiceRunning(false);
     diagnosticsTimer?.cancel();
     diagnosticsTimer = null;
     for (final token in downloadTokens) {
-      token.cancel('Receiver services stopped by the user.');
+      token.cancel('HTTP server stopped by the user.');
     }
 
     final server = httpServer;
@@ -244,22 +185,7 @@ void onReceiverStart(ServiceInstance service) async {
 
     String? stopError;
     try {
-      await ftpServer.stop();
-    } catch (error) {
-      stopError = 'FTP shutdown failed: $error';
-    }
-    try {
-      await downloadStorageChannel.invokeMethod<void>('releaseWifiLock');
-      await DiagnosticsLogService.record('wifi_lock_released');
-    } on PlatformException catch (error) {
-      stopError ??= 'Could not release Wi-Fi lock: ${error.message}';
-      await DiagnosticsLogService.record(
-        'wifi_lock_release_failed',
-        details: {'error': error.message ?? error.code},
-      );
-    }
-    try {
-      await downloadStorageChannel.invokeMethod<void>('setFtpEnabled', {
+      await downloadStorageChannel.invokeMethod<void>('setHttpEnabled', {
         'enabled': false,
       });
     } on PlatformException catch (error) {
@@ -270,36 +196,26 @@ void onReceiverStart(ServiceInstance service) async {
     } on Exception catch (error) {
       stopError ??= 'Could not finish cancelling downloads: $error';
     }
-    if (stopError == null) {
-      service.invoke('ftpStatus', {
-        'text': 'HTTP and FTP servers stopped.',
-        'running': false,
-        'port': null,
-      });
-      service.invoke('status', {'text': 'HTTP and FTP servers stopped.'});
-    } else {
-      service.invoke('ftpStatus', {
-        'text': stopError,
-        'running': false,
-        'port': null,
-      });
-    }
+    final message = stopError ?? 'HTTP download server stopped.';
+    publishHttpStatus(message, running: false);
+    service.invoke('status', {'text': message});
     await DiagnosticsLogService.record(
-      'receiver_service_stopped',
+      'http_server_service_stopped',
       details: {'reason': 'Stop requested by the user.', 'error': ?stopError},
     );
     await service.stopSelf();
+  }
+
+  service.on('stopHttp').listen((_) async {
+    await stopHttpServer();
   });
 
-  service.on('getFtpStatus').listen((_) {
-    service.invoke('ftpStatus', {
-      'text': servicesRunning
-          ? 'HTTP and FTP servers running.'
-          : ftpServer.isRunning
-          ? 'Starting HTTP and FTP servers...'
-          : runtimeState.ftpStatusText,
-      'running': servicesRunning,
-      'port': ftpServer.activePort,
+  service.on('getHttpStatus').listen((_) {
+    service.invoke('httpStatus', {
+      'text': httpRunning
+          ? 'HTTP download server running on port $kHttpPort.'
+          : 'HTTP download server is stopped.',
+      'running': httpRunning,
     });
   });
 
@@ -324,19 +240,7 @@ void onReceiverStart(ServiceInstance service) async {
     }
   });
 
-  // 1. UDP Broadcast Beacon so New Phone finds Old Phone automatically
   try {
-    final wifiLockMode = await downloadStorageChannel.invokeMethod<String>(
-      'acquireWifiLock',
-    );
-    if (wifiLockMode == null || wifiLockMode.isEmpty) {
-      throw StateError('Android did not report the active Wi-Fi lock mode.');
-    }
-    await DiagnosticsLogService.record(
-      'wifi_lock_acquired',
-      details: {'mode': wifiLockMode},
-    );
-    await ftpServer.start();
     udp = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
     udp!.broadcastEnabled = true;
 
@@ -376,13 +280,12 @@ void onReceiverStart(ServiceInstance service) async {
       kHttpPort,
       shared: true,
     );
-    servicesRunning = true;
+    httpRunning = true;
     runtimeState.updateStatus(service, 'Listening on Wi-Fi port $kHttpPort...');
-    service.invoke('ftpStatus', {
-      'text': 'HTTP and FTP servers running.',
-      'running': true,
-      'port': ftpServer.activePort,
-    });
+    publishHttpStatus(
+      'HTTP download server running on port $kHttpPort.',
+      running: true,
+    );
 
     httpServer!.listen((HttpRequest req) async {
       final remoteIp = req.connectionInfo?.remoteAddress;
@@ -505,7 +408,7 @@ void onReceiverStart(ServiceInstance service) async {
         final cancelToken = CancelToken();
         downloadTokens.add(cancelToken);
         downloadQueue = downloadQueue.then((_) async {
-          if (!servicesRunning || cancelToken.isCancelled) {
+          if (!httpRunning || cancelToken.isCancelled) {
             downloadTokens.remove(cancelToken);
             return;
           }
@@ -530,34 +433,35 @@ void onReceiverStart(ServiceInstance service) async {
     });
 
     await DiagnosticsLogService.record(
-      'servers_started',
-      details: {
-        'httpPort': kHttpPort,
-        'ftpPort': ftpServer.activePort,
-        'rssBytes': ProcessInfo.currentRss,
-      },
+      'http_server_started',
+      details: {'httpPort': kHttpPort, 'rssBytes': ProcessInfo.currentRss},
     );
     diagnosticsTimer = Timer.periodic(const Duration(minutes: 1), (_) {
-      unawaited(DiagnosticsLogService.recordServiceHeartbeat());
-      unawaited(
-        DiagnosticsLogService.record(
-          'receiver_service_heartbeat',
-          details: {
-            'httpRunning': httpServer != null,
-            'ftpRunning': ftpServer.isRunning,
-            'ftpPort': ftpServer.activePort,
-            'rssBytes': ProcessInfo.currentRss,
-            'downloadQueuePending': downloadTokens.length,
-          },
-        ),
-      );
+      unawaited(() async {
+        try {
+          await DiagnosticsLogService.recordServiceHeartbeat();
+          await DiagnosticsLogService.record(
+            'http_server_heartbeat',
+            details: {
+              'httpRunning': httpServer != null,
+              'rssBytes': ProcessInfo.currentRss,
+              'downloadQueuePending': downloadTokens.length,
+            },
+          );
+        } on PlatformException catch (error) {
+          await DiagnosticsLogService.record(
+            'http_server_heartbeat_failed',
+            details: {'error': error.message ?? error.code},
+          );
+        }
+      }());
     });
   } catch (error, stackTrace) {
     stopping = true;
-    servicesRunning = false;
+    httpRunning = false;
     diagnosticsTimer?.cancel();
     await DiagnosticsLogService.record(
-      'receiver_service_startup_failed',
+      'http_server_startup_failed',
       details: {'error': error.toString(), 'stackTrace': '$stackTrace'},
     );
     await DiagnosticsLogService.markServiceRunning(false);
@@ -567,24 +471,10 @@ void onReceiverStart(ServiceInstance service) async {
     udp = null;
     beaconTimer?.cancel();
     beaconTimer = null;
-    try {
-      await downloadStorageChannel.invokeMethod<void>('releaseWifiLock');
-      await DiagnosticsLogService.record('wifi_lock_released');
-    } on PlatformException catch (error) {
-      await DiagnosticsLogService.record(
-        'wifi_lock_release_failed',
-        details: {'error': error.message ?? error.code},
-      );
-    }
-    await ftpServer.stop();
-    await downloadStorageChannel.invokeMethod<void>('setFtpEnabled', {
+    await downloadStorageChannel.invokeMethod<void>('setHttpEnabled', {
       'enabled': false,
     });
-    service.invoke('ftpStatus', {
-      'text': 'Could not start servers: $error',
-      'running': false,
-      'port': null,
-    });
+    publishHttpStatus('Could not start HTTP server: $error', running: false);
     await service.stopSelf();
   }
 }

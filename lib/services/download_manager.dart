@@ -99,21 +99,14 @@ String _resolveFilename(String url, Headers headers, String? customName) {
   return _sanitizeFilename('', defaultExt: defaultExt);
 }
 
-Future<void> setServiceNotification(
-  ServiceInstance service,
-  ReceiverRuntimeState state,
-  String title,
-  String content,
-) async {
-  if (service is AndroidServiceInstance) {
-    try {
-      await service.setForegroundNotificationInfo(
-        title: title,
-        content: '$content\n${state.ftpStatusText}',
-      );
-    } on Exception catch (error) {
-      debugPrint('Could not update the foreground notification: $error');
-    }
+Future<void> setServiceNotification(String title, String content) async {
+  try {
+    await downloadStorageChannel.invokeMethod<void>('setHttpNotificationInfo', {
+      'title': title,
+      'content': content,
+    });
+  } on Exception catch (error) {
+    debugPrint('Could not update the HTTP foreground notification: $error');
   }
 }
 
@@ -152,7 +145,7 @@ Future<void> downloadVideo({
       file: fileName,
       progress: 0,
     );
-    await setServiceNotification(service, state, 'Starting download...', url);
+    await setServiceNotification('Starting download...', url);
 
     final useSelectedFolder =
         await downloadStorageChannel.invokeMethod<bool>('hasSelectedFolder') ??
@@ -268,12 +261,7 @@ Future<void> downloadVideo({
             file: fileName,
             progress: pct,
           );
-          await setServiceNotification(
-            service,
-            state,
-            'Downloading ($pct%)',
-            fileName,
-          );
+          await setServiceNotification('Downloading ($pct%)', fileName);
         }
       } else {
         final now = DateTime.now();
@@ -286,12 +274,7 @@ Future<void> downloadVideo({
             downloading: true,
             file: fileName,
           );
-          await setServiceNotification(
-            service,
-            state,
-            'Downloading ($mb MB)',
-            fileName,
-          );
+          await setServiceNotification('Downloading ($mb MB)', fileName);
         }
       }
     }
@@ -304,7 +287,7 @@ Future<void> downloadVideo({
       file: fileName,
       progress: 99,
     );
-    await setServiceNotification(service, state, 'Saving file...', fileName);
+    await setServiceNotification('Saving file...', fileName);
 
     final writerId = documentWriterId;
     if (writerId != null) {
@@ -362,9 +345,7 @@ Future<void> downloadVideo({
     );
   } finally {
     await setServiceNotification(
-      service,
-      state,
-      'Media Receiver Active',
+      'HTTP download server',
       'Ready for next link ($fileName)',
     );
   }

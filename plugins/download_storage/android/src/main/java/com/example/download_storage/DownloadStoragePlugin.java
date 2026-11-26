@@ -2,10 +2,14 @@ package com.example.download_storage;
 
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
-import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
@@ -32,24 +36,33 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
+import org.json.JSONObject;
 
-public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
+public final class DownloadStoragePlugin implements
+        FlutterPlugin,
+        MethodChannel.MethodCallHandler {
     private static final String CHANNEL = "com.example.ftp_server/download_storage";
     private static final String PREFERENCES = "download_settings";
     private static final String TREE_URI_KEY = "directory_tree_uri";
     private static final String FTP_USERNAME_KEY = "ftp_username";
     private static final String FTP_PASSWORD_KEY = "ftp_password";
     private static final String FTP_ENABLED_KEY = "ftp_enabled";
+    private static final String HTTP_ENABLED_KEY = "http_enabled";
     private static final String RECEIVER_SERVICE_RUNNING_KEY = "receiver_service_running";
     private static final String RECEIVER_SERVICE_STARTED_AT_KEY = "receiver_service_started_at";
     private static final String RECEIVER_SERVICE_HEARTBEAT_AT_KEY = "receiver_service_heartbeat_at";
+    private static final String HTTP_NOTIFICATION_CHANNEL_ID = "http_download_server";
+    private static final int HTTP_NOTIFICATION_ID = 112233;
     private static final String DIAGNOSTIC_LOG_FILE = "receiver_diagnostics.log";
     private static final int MAX_DIAGNOSTIC_LOG_BYTES = 512 * 1024;
     private static final Object DIAGNOSTIC_LOG_LOCK = new Object();
@@ -107,7 +120,13 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
 
     private Context context;
     private MethodChannel channel;
-    private WifiManager.WifiLock wifiLock;
+
+    public DownloadStoragePlugin() {
+    }
+
+    DownloadStoragePlugin(Context context) {
+        this.context = context.getApplicationContext();
+    }
 
     @Override
     public void onAttachedToEngine(@NonNull FlutterPluginBinding binding) {
@@ -142,6 +161,45 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
                         Context.MODE_PRIVATE
                 ).getBoolean(FTP_ENABLED_KEY, false));
                 break;
+            case "isHttpEnabled":
+                runIo(result, () -> context.getSharedPreferences(
+                        PREFERENCES,
+                        Context.MODE_PRIVATE
+                ).getBoolean(HTTP_ENABLED_KEY, false));
+                break;
+            case "setHttpEnabled":
+                Boolean httpEnabled = call.argument("enabled");
+                if (httpEnabled == null) {
+                    result.error("invalid_state", "An HTTP enabled state is required.", null);
+                } else {
+                    runIo(result, () -> {
+                        boolean saved = context.getSharedPreferences(
+                                PREFERENCES,
+                                Context.MODE_PRIVATE
+                        ).edit().putBoolean(HTTP_ENABLED_KEY, httpEnabled).commit();
+                        if (!saved) {
+                            throw new IllegalStateException(
+                                    "Could not save the HTTP server state."
+                            );
+                        }
+                        return null;
+                    });
+                }
+                break;
+            case "setHttpNotificationInfo":
+                String httpTitle = call.argument("title");
+                String httpContent = call.argument("content");
+                if (httpTitle == null || httpContent == null) {
+                    result.error(
+                            "invalid_notification",
+                            "HTTP notification title and content are required.",
+                            null
+                    );
+                } else {
+                    updateHttpNotification(httpTitle, httpContent);
+                    result.success(null);
+                }
+                break;
             case "setFtpEnabled":
                 Boolean enabled = call.argument("enabled");
                 if (enabled == null) {
@@ -153,22 +211,50 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
                                 Context.MODE_PRIVATE
                         ).edit().putBoolean(FTP_ENABLED_KEY, enabled).commit();
                         if (!saved) {
-                            throw new IOException("Could not save the FTP server state.");
+                            throw new IllegalStateException(
+                                    "Could not save the FTP server state."
+                            );
                         }
                         return null;
                     });
                 }
                 break;
-            case "acquireWifiLock":
+            case "startNativeFtpService":
                 try {
-                    result.success(acquireWifiLock());
-                } catch (IllegalStateException | SecurityException error) {
-                    result.error("wifi_lock_failed", error.getMessage(), null);
+                    boolean saved = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+                            .edit()
+                            .putBoolean(FTP_ENABLED_KEY, true)
+                            .commit();
+                    if (!saved) {
+                        throw new IllegalStateException(
+                                "Could not save the FTP server state."
+                        );
+                    }
+                    NativeFtpService.start(context);
+                    result.success(null);
+                } catch (RuntimeException error) {
+                    result.error(
+                            "native_ftp_start_failed",
+                            error.getMessage() == null
+                                    ? "Android could not start the native FTP service."
+                                    : error.getMessage(),
+                            null
+                    );
                 }
                 break;
-            case "releaseWifiLock":
-                releaseWifiLock();
+            case "stopNativeFtpService":
+                context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(FTP_ENABLED_KEY, false)
+                        .putBoolean("native_ftp_running", false)
+                        .putInt("native_ftp_port", 0)
+                        .putString("native_ftp_message", "Native FTP service stopped.")
+                        .apply();
+                context.stopService(NativeFtpService.serviceIntent(context));
                 result.success(null);
+                break;
+            case "getNativeFtpStatus":
+                runIo(result, this::getNativeFtpStatus);
                 break;
             case "appendDiagnosticLog":
                 String diagnosticEntry = call.argument("entry");
@@ -350,36 +436,306 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
         }
     }
 
-    private String acquireWifiLock() {
-        if (wifiLock != null && wifiLock.isHeld()) {
-            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                    ? "full_low_latency"
-                    : "full_high_performance";
+    private Map<String, Object> getNativeFtpStatus() {
+            android.content.SharedPreferences preferences = context.getSharedPreferences(
+                    PREFERENCES,
+                    Context.MODE_PRIVATE
+            );
+            Map<String, Object> status = new HashMap<>();
+            status.put("running", preferences.getBoolean("native_ftp_running", false));
+            status.put("port", preferences.getInt("native_ftp_port", 0));
+            status.put("message", preferences.getString(
+                    "native_ftp_message",
+                    "Native FTP service is stopped."
+            ));
+            return status;
         }
-        Object service = context.getSystemService(Context.WIFI_SERVICE);
-        if (!(service instanceof WifiManager)) {
-            throw new IllegalStateException("Wi-Fi service is unavailable.");
+
+    private void updateHttpNotification(String title, String content) {
+        createHttpNotificationChannel();
+        Intent stopIntent = new Intent(context, HttpNotificationActionReceiver.class)
+                .setAction(HttpNotificationActionReceiver.ACTION_STOP_HTTP);
+        int pendingIntentFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            pendingIntentFlags |= PendingIntent.FLAG_IMMUTABLE;
         }
-        WifiManager wifiManager = (WifiManager) service;
-        int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
-        wifiLock = wifiManager.createWifiLock(mode, "ftp_server:receiver");
-        wifiLock.setReferenceCounted(false);
-        wifiLock.acquire();
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                ? "full_low_latency"
-                : "full_high_performance";
+        PendingIntent stopPendingIntent = PendingIntent.getBroadcast(
+                context,
+                2,
+                stopIntent,
+                pendingIntentFlags
+        );
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? new Notification.Builder(context, HTTP_NOTIFICATION_CHANNEL_ID)
+                : new Notification.Builder(context);
+        Notification notification = builder
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle(title)
+                .setContentText(content)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .addAction(
+                        android.R.drawable.ic_media_pause,
+                        "Stop HTTP server",
+                        stopPendingIntent
+                )
+                .build();
+        NotificationManager manager = (NotificationManager) context.getSystemService(
+                Context.NOTIFICATION_SERVICE
+        );
+        if (manager == null) {
+            throw new IllegalStateException("Android notification service is unavailable.");
+        }
+        manager.notify(HTTP_NOTIFICATION_ID, notification);
     }
 
-    private void releaseWifiLock() {
-        WifiManager.WifiLock lock = wifiLock;
-        wifiLock = null;
-        if (lock != null && lock.isHeld()) {
-            lock.release();
+    private void createHttpNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
         }
+        NotificationChannel channel = new NotificationChannel(
+                HTTP_NOTIFICATION_CHANNEL_ID,
+                "HTTP download server",
+                NotificationManager.IMPORTANCE_LOW
+        );
+        channel.setDescription("Shows the status of the HTTP download server.");
+        NotificationManager manager = (NotificationManager) context.getSystemService(
+                Context.NOTIFICATION_SERVICE
+        );
+        if (manager == null) {
+            throw new IllegalStateException("Android notification service is unavailable.");
+        }
+        manager.createNotificationChannel(channel);
     }
 
+    NativeFtpServer.Storage nativeFtpStorage() {
+            return new NativeFtpServer.Storage() {
+                @Override
+                public Map<String, String> getCredentials() throws Exception {
+                    return getNativeFtpCredentials();
+                }
+
+                @Override
+                public List<Map<String, Object>> listDirectory(String path) throws Exception {
+                    return listNativeFtpDirectory(path);
+                }
+
+                @Override
+                public Map<String, Object> stat(String path) throws Exception {
+                    return statNativeFtpPath(path);
+                }
+
+                @Override
+                public int startReading(String path, long offset) throws Exception {
+                    return startNativeFtpReading(path, offset);
+                }
+
+                @Override
+                public byte[] readChunk(int readerId, int maxBytes) throws Exception {
+                    return readNativeFtpChunk(readerId, maxBytes);
+                }
+
+                @Override
+                public void closeReading(int readerId) throws Exception {
+                    closeNativeFtpReading(readerId);
+                }
+
+                @Override
+                public int startWriting(String path, boolean append, long offset) throws Exception {
+                    return startNativeFtpWriting(path, append, offset);
+                }
+
+                @Override
+                public void writeChunk(int writerId, byte[] bytes) throws Exception {
+                    writeNativeFtpChunk(writerId, bytes);
+                }
+
+                @Override
+                public void finishWriting(int writerId) throws Exception {
+                    finishNativeFtpWriting(writerId);
+                }
+
+                @Override
+                public void cancelWriting(int writerId) throws Exception {
+                    cancelNativeFtpWriting(writerId);
+                }
+
+                @Override
+                public void delete(String path) throws Exception {
+                    deleteNativeFtpPath(path);
+                }
+
+                @Override
+                public void makeDirectory(String path) throws Exception {
+                    makeNativeFtpDirectory(path);
+                }
+
+                @Override
+                public void removeDirectory(String path) throws Exception {
+                    removeNativeFtpDirectory(path);
+                }
+
+                @Override
+                public void rename(String source, String destination) throws Exception {
+                    renameNativeFtpPath(source, destination);
+                }
+            };
+        }
+
+    private Map<String, String> getNativeFtpCredentials() throws Exception {
+            return runNativeStorageIo(this::getFtpCredentials);
+        }
+
+    private List<Map<String, Object>> listNativeFtpDirectory(String path) throws Exception {
+            return runNativeStorageIo(() -> DownloadStoragePlugin.this.listDirectory(path));
+        }
+
+    private Map<String, Object> statNativeFtpPath(String path) throws Exception {
+            return runNativeStorageIo(() -> DownloadStoragePlugin.this.stat(path));
+        }
+
+    private int startNativeFtpReading(String path, long offset) throws Exception {
+            return runNativeStorageIo(() -> DownloadStoragePlugin.this.startReading(path, offset));
+        }
+
+    private byte[] readNativeFtpChunk(int readerId, int maxBytes) throws Exception {
+            return runNativeStorageIo(() -> DownloadStoragePlugin.this.readChunk(readerId, maxBytes));
+        }
+
+    private void closeNativeFtpReading(int readerId) throws Exception {
+            runNativeStorageIo(() -> {
+                DownloadStoragePlugin.this.closeReading(readerId);
+                return null;
+            });
+        }
+
+    private int startNativeFtpWriting(String path, boolean append, long offset) throws Exception {
+            return runNativeStorageIo(() -> DownloadStoragePlugin.this.startWriting(
+                    path,
+                    append,
+                    offset,
+                    true
+            ));
+        }
+
+    private void writeNativeFtpChunk(int writerId, byte[] bytes) throws Exception {
+            runNativeStorageIo(() -> {
+                ActiveWriter writer = writers.get(writerId);
+                if (writer == null) {
+                    throw new IOException("The FTP writer is no longer available.");
+                }
+                writer.output.write(bytes);
+                return null;
+            });
+        }
+
+    private void finishNativeFtpWriting(int writerId) throws Exception {
+            runNativeStorageIo(() -> {
+                DownloadStoragePlugin.this.finishWriting(writerId);
+                return null;
+            });
+        }
+
+    private void cancelNativeFtpWriting(int writerId) throws Exception {
+            runNativeStorageIo(() -> {
+                DownloadStoragePlugin.this.cancelWriting(writerId);
+                return null;
+            });
+        }
+
+    private void deleteNativeFtpPath(String path) throws Exception {
+            runNativeStorageIo(() -> {
+                DownloadStoragePlugin.this.delete(path);
+                return null;
+            });
+        }
+
+    private void makeNativeFtpDirectory(String path) throws Exception {
+            runNativeStorageIo(() -> {
+                DownloadStoragePlugin.this.makeDirectory(path);
+                return null;
+            });
+        }
+
+    private void removeNativeFtpDirectory(String path) throws Exception {
+            runNativeStorageIo(() -> {
+                DownloadStoragePlugin.this.removeDirectory(path);
+                return null;
+            });
+        }
+
+    private void renameNativeFtpPath(String source, String destination) throws Exception {
+            runNativeStorageIo(() -> {
+                DownloadStoragePlugin.this.rename(source, destination);
+                return null;
+            });
+        }
+
+    void recordNativeDiagnostic(String event, String message) throws Exception {
+            runNativeStorageIo(() -> {
+                java.text.SimpleDateFormat timestamp = new java.text.SimpleDateFormat(
+                        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                        Locale.ROOT
+                );
+                timestamp.setTimeZone(java.util.TimeZone.getTimeZone("UTC"));
+                String entry = new JSONObject()
+                        .put("timestamp", timestamp.format(new java.util.Date()))
+                        .put("event", event)
+                        .put("message", message)
+                        .toString();
+                appendDiagnosticLog(entry);
+                return null;
+            });
+        }
+
+    void closeNativeStorage() throws Exception {
+            try {
+                runNativeStorageIo(() -> {
+                    for (ActiveWriter writer : writers.values()) {
+                        try {
+                            writer.output.close();
+                            if (writer.treeUri == null) {
+                                writer.partFile.delete();
+                            } else {
+                                DocumentsContract.deleteDocument(
+                                        context.getContentResolver(),
+                                        writer.partUri
+                                );
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    for (ActiveReader reader : readers.values()) {
+                        try {
+                            reader.input.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                    writers.clear();
+                    readers.clear();
+                    activeTargets.clear();
+                    return null;
+                });
+            } finally {
+                ioExecutor.shutdown();
+            }
+        }
+
+    private <T> T runNativeStorageIo(Callable<T> operation) throws Exception {
+            Future<T> future = ioExecutor.submit(operation);
+            try {
+                return future.get();
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Native FTP storage operation was interrupted.", error);
+            } catch (ExecutionException error) {
+                Throwable cause = error.getCause();
+                if (cause instanceof Exception) {
+                    throw (Exception) cause;
+                }
+                throw new IOException("Native FTP storage operation failed.", cause);
+            }
+        }
     private void appendDiagnosticLog(String entry) throws IOException {
         byte[] bytes = (entry.replace('\r', ' ').replace('\n', ' ') + "\n")
                 .getBytes(StandardCharsets.UTF_8);
@@ -1354,7 +1710,6 @@ public final class DownloadStoragePlugin implements FlutterPlugin, MethodChannel
 
     @Override
     public void onDetachedFromEngine(@NonNull FlutterPluginBinding binding) {
-        releaseWifiLock();
         channel.setMethodCallHandler(null);
         ioExecutor.execute(() -> {
             for (ActiveWriter writer : writers.values()) {
